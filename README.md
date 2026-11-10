@@ -30,9 +30,12 @@ run long jobs. Agents keep running in the apps you already use. gang only observ
 Delivery and waking:
 - Hooks add a short `[gang]` notice at an agent's next tool call. Claude agents are woken by a background `Stop` hook;
   Codex agents wait "on call" after each turn. Neither spends tokens while waiting.
-- Messages that need a reply wake their recipient if it's on call (or as soon as its turn ends): questions, answers,
-  handoffs, task assignments, and anything you send. Plain FYI messages, findings and decisions don't. Wakes are
-  rate-limited (12 per agent per hour) and shown on the dashboard.
+- A message to one agent wakes it so it acts on it: right away if it's on call, or as soon as its current turn ends
+  (also when it was asleep and you later reopen it). Messages of kind `fyi`, findings and decisions don't wake.
+  Broadcasts wake everyone only when you send them or when they're a question, answer or handoff. Several messages to
+  a busy agent become one wake. Wakes are rate-limited (12 per agent per hour) and shown on the dashboard.
+- Codex agents stay on call for up to 8 hours after their last real turn (Team settings → Guardrails). Codex ends a
+  wait after about an hour, so gang renews it just before then with a one-line turn ("on call").
 
 ## Start
 Requires Node ≥ 24 (TypeScript runs directly; no build step).
@@ -85,6 +88,7 @@ prompt for you.
 | Ping-pong: two agents waking each other this many times each in 30 min holds the pair and alerts you | 3 |
 | Messages an agent can send per 10 min | 40 |
 | Running jobs per team; maximum job runtime | 4; off |
+| Hours a Codex agent stays on call after its last real turn | 8 |
 | **Pause** (header button or `gang pause`) and **quiet hours** | off |
 
 While paused or in quiet hours, agents finish their current turn but don't go on call, and teammates' wakes become plain

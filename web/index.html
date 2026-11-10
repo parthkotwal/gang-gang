@@ -773,6 +773,7 @@ const GR = [
   ["max_running_jobs", "Running jobs per team", ""],
   ["max_job_hours", "Stop jobs after this many hours (0 = never)", ""],
   ["approval_nudge_s", "Notify me when an approval waits (seconds, 0 = off)", ""],
+  ["on_call_hours", "Hours a Codex agent stays on call after its last real turn", "Codex ends each wait after about an hour; gang renews it with a one-line turn until this runs out."],
 ];
 function guardrailsHtml(st) {
   const q = st.quiet_hours;

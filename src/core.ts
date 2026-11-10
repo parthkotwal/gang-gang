@@ -22,11 +22,15 @@ export const DEFAULT_SETTINGS = {
   max_running_jobs: 4,                 // per team
   max_job_hours: 0,                    // kill jobs running longer than this (0 = no limit)
   approval_nudge_s: 45,                // notify you when an approval has waited this long
+  on_call_hours: 8,                    // keep Codex agents on call this long after their last real turn (0 = ~1 h)
 };
 export type Settings = typeof DEFAULT_SETTINGS;
 export const HUMAN = "human";
-/** Message kinds that ask the recipient to do something, so they wake it. */
+/** Message kinds that ask the recipient to do something, so they wake it even when broadcast. */
 export const WAKING_KINDS = new Set(["question", "answer", "handoff", "task"]);
+/** Message kinds that never wake: plain FYIs, findings and decisions. Any other direct message wakes its recipient. */
+export const QUIET_KINDS = new Set(["fyi", "finding", "decision", "wake"]);
+
 export const HUB = "gang";
 const TASK_STATUSES = ["open", "in_progress", "review", "done", "cancelled"];
 
@@ -37,6 +41,9 @@ export type HookResult = { context?: string | null; deny?: string | null };
 export class Core {
   db: DatabaseSync;
   waiters = new Map<string, Waiter>(); // session_id -> pending Stop-hook long-poll
+  /** How long before the Codex hook's own deadline the hub renews the on-call wait. */
+  renewMarginMs = 90_000;
+  onCallSince = new Map<string, number>(); // session_id -> start of the current on-call stretch (renewals keep it)
   leadWaiters = new Map<string, (text: string | null) => void>(); // lead session_id -> Stop-hook long-poll
   leadNoticedAt = new Map<string, number>(); // lead id -> when it last got a notice (approvals are live state)
   /** Set while the lead acts on the user's behalf: everything recorded meanwhile is labeled "via <lead>". */
@@ -238,9 +245,9 @@ export class Core {
 
   // ---------- messages ----------
   /**
-   * Send a message. Messages that need the recipient to act wake it (if it's on call, or when its turn ends):
-   * questions, answers, handoffs and task assignments, plus anything from the user. Plain FYI messages, findings and
-   * decisions don't. opts.wake forces it on/off. Broadcasts only wake when the user sends them.
+   * Send a message. A message to one agent wakes it (if it's on call, or when its turn ends) unless it's an fyi,
+   * finding or decision. Broadcasts wake everyone only when the user sends them or they're a question/answer/handoff.
+   * opts.wake forces it on/off.
    */
   send(team: string, from: string, to: string, body: string, kind = "msg", thread_id: number | null = null,
     opts: { wake?: boolean } = {}): Message & { wake?: any } {
@@ -266,11 +273,16 @@ export class Core {
     const actKind = kind === "finding" ? "finding" : kind === "decision" || kind === "task" ? null : "message";
     if (actKind) this.activity(team, actKind, from, to, body, id);
     const m = this.db.prepare("SELECT * FROM messages WHERE id=?").get(id) as unknown as Message & { wake?: any };
-    const wants = opts.wake ?? ((from === HUMAN && !this.via) || WAKING_KINDS.has(kind));
+    // Direct messages wake their recipient (unless fyi/finding/decision). Broadcasts wake everyone only when they come
+    // from the user or ask for something (question/answer/handoff).
+    const wants = opts.wake ?? (to === "*"
+      ? (from === HUMAN && !this.via) || WAKING_KINDS.has(kind)
+      : (from === HUMAN && !this.via) || !QUIET_KINDS.has(kind));
     if (wants && kind !== "wake" && to !== HUMAN) {
       if (to === "*") {
-        if (from === HUMAN) {
-          const results = this.agents(team).map((a) => ({ agent: a.name, ...this.wake(team, from, a.name, body, { message: m }) }));
+        {
+          const results = this.agents(team).filter((a) => a.name !== from)
+            .map((a) => ({ agent: a.name, ...this.wake(team, from, a.name, body, { message: m }) }));
           m.wake = { method: "broadcast", note: results.map((r) => `${r.agent}: ${r.method}`).join(", "), results };
         }
       } else m.wake = this.wake(team, from, to, body, { message: m });
@@ -353,11 +365,17 @@ export class Core {
         return held("ping_pong", `${from} and ${to} keep waking each other`,
           `${from} and ${to} have woken each other ${ab}+${ba} times in 30 min; wakes between them are held for now. Check whether they're stuck in a loop.`);
     }
+    const waiter = target.session_id ? this.waiters.get(target.session_id) : undefined;
+    // already has an undelivered wake: this message just joins it (one wake, not several)
+    if (!waiter && opts.message && this.pendingWakes(target).length) {
+      const busy = target.status === "working" || target.status === "waiting_permission";
+      return { delivered: false, method: busy ? "pending" : "waiting",
+        note: busy ? `${to} is busy; it will be woken when its turn ends.` : `${to} isn't on call right now; it will act on this when it's back.` };
+    }
     const msg = opts.message ?? this.send(team, from, to, reason, "wake", null, { wake: false });
     const r = this.db.prepare(`INSERT INTO wakes (team, from_agent, to_agent, reason, created, exempt, via) VALUES (?,?,?,?,?,?,?)`)
       .run(team, from, to, reason, now(), exempt ? 1 : 0, from === HUMAN ? this.via : null);
     const wakeId = Number(r.lastInsertRowid);
-    const waiter = target.session_id ? this.waiters.get(target.session_id) : undefined;
     let method: string;
     if (waiter) {
       method = "on_call";
@@ -365,9 +383,10 @@ export class Core {
     } else if (target.status === "working" || target.status === "waiting_permission") {
       method = "pending";
     } else if (opts.message) {
-      // a message's automatic wake for an agent that isn't listening: it just waits in the inbox (no alert)
+      // a message's automatic wake for an agent that isn't listening: no alert; it's delivered as soon as the agent
+      // ends its next turn (so it acts on it then instead of going back on call)
       method = "waiting";
-      this.db.prepare("UPDATE wakes SET method='waiting', delivered_at=? WHERE id=?").run(now(), wakeId);
+      this.db.prepare("UPDATE wakes SET method='waiting' WHERE id=?").run(wakeId);
     } else {
       method = "notified";
       // no point notifying the user about a wake they sent themselves (from the dashboard or CLI)
@@ -382,7 +401,7 @@ export class Core {
     const note = {
       on_call: `${to} was on call and has been woken.`,
       pending: `${to} is busy; it sees a notice at its next tool call and will be woken when its turn ends.`,
-      waiting: `${to} isn't on call right now; the message waits in its inbox.`,
+      waiting: `${to} isn't on call right now; it will act on this when its current session next ends a turn.`,
       notified: from === HUMAN && !this.via
         ? `${to} is asleep (not listening for wakes), so it can't be resumed from here. Your message is in its inbox: open its thread in ${target.app ?? "its app"} and send anything to resume it.`
         : `${to} is asleep; the user was notified to wake it. Your message is in its inbox.`,
@@ -406,6 +425,7 @@ export class Core {
     const who = [...new Set(wakes.map((w) => this.senderLabel(w)))].join(", ") || "a teammate";
     const reasons = wakes.map((w) => `- ${this.senderLabel(w)}: "${oneLine(w.reason, 160)}"`).join("\n");
     this.waiters.delete(a.session_id!);
+    this.onCallSince.delete(a.session_id!);
     this.setStatus(a, "working");
     waiter.resolve(`[gang] You were woken by ${who} via the gang hub (set up by the user).\n${reasons}\n` +
       `You have ${unread.length} unread message(s): call the gang \`inbox\` tool, act on them as appropriate, then stop when done.`);
@@ -425,14 +445,28 @@ export class Core {
       let done = false;
       const finish = (text: string | null) => { if (!done) { done = true; clearTimeout(timer); resolve(text); } };
       const waiter: Waiter = { team: a.team, name: a.name, resolve: finish };
+      // Codex's Stop hook has a fixed timeout (~1 h). Shortly before it, renew: a one-line turn that ends right away
+      // and puts the agent back on call, up to on_call_hours after its last real work.
+      const since = this.onCallSince.get(sid) ?? now();
+      this.onCallSince.set(sid, since);
+      const renewable = a.runtime === "codex" && timeoutMs > 2 * this.renewMarginMs;
       const timer = setTimeout(() => {
+        if (renewable && this.waiters.get(sid) === waiter) {
+          const cur = this.agentBySession(sid);
+          const hours = this.settings(a.team).on_call_hours;
+          if (cur && cur.wakeable && now() - since < hours * 3600_000 && !this.holdReason(a.team)) {
+            this.waiters.delete(sid);
+            return finish("[gang] Automatic on-call renewal: nothing new for you. Do no work and call no tools; " +
+              "reply with just \"on call\" and end your turn.");
+          }
+        }
         if (this.waiters.get(sid) === waiter) {
           this.waiters.delete(sid);
           const cur = this.agentBySession(sid);
           if (cur) { this.setStatus(cur, "asleep"); this.activity(cur.team, "status", cur.name, null, "on-call window ended, now asleep"); }
         }
         finish(null);
-      }, timeoutMs);
+      }, renewable ? timeoutMs - this.renewMarginMs : timeoutMs);
       onCancel(() => {
         if (this.waiters.get(sid) === waiter) {
           this.waiters.delete(sid);
@@ -648,6 +682,7 @@ export class Core {
     if (event === "PostToolUse" || event === "UserPromptSubmit" || event === "SessionStart" || event === "Stop") this.clearApproval(a);
     if (event === "UserPromptSubmit" && !String(p.prompt ?? "").includes("[gang]")) {
       this.db.prepare("UPDATE agents SET auto_turns=0 WHERE team=? AND name=?").run(a.team, a.name); // the user is back in the loop
+      this.onCallSince.delete(sid); // a fresh on-call window starts after this turn
     }
     if (event === "SessionStart") {
       const w = this.waiters.get(sid);

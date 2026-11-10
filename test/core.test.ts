@@ -426,30 +426,67 @@ test("on-call switch: off → idle after each turn (typing works), still deliver
   core.wake(T, "human", "impl", "go"); await again;
 });
 
-test("messages that need a reply wake the recipient; FYIs, findings, decisions and agent broadcasts don't", async () => {
+test("direct messages wake the recipient; fyi, findings, decisions and plain agent broadcasts don't", async () => {
   const { core, T } = setup();
   core.register({ team: T, name: "rev", role: "reviewer", runtime: "codex", cwd: "/repo", session_id: "s-rev" });
-  // a question from a teammate wakes an on-call recipient, with no duplicate message
+  // a teammate's direct message (even kind msg) wakes an on-call recipient, with no duplicate message
   let p = core.stopWait("s-plan", 5000, never);
-  const q = core.send(T, "rev", "planner", "is 8192 right for the sweep?", "question");
+  const q = core.send(T, "rev", "planner", "shared the eval mapping: evals lacks the workload adapter");
   assert.equal(q.wake.method, "on_call");
-  assert.match((await p)!, /woken by rev[\s\S]*8192/);
+  assert.match((await p)!, /woken by rev[\s\S]*workload adapter/);
   assert.equal(core.unread(T, "planner").length, 1, "one message, not message + wake");
-  // plain FYI, findings, decisions: no wake
+  core.inbox(T, "planner");
+  // fyi, findings, decisions, plain agent broadcasts: no wake
   p = core.stopWait("s-plan", 300, never);
-  assert.equal(core.send(T, "rev", "planner", "fyi: lint is clean").wake, undefined);
+  assert.equal(core.send(T, "rev", "planner", "lint is clean", "fyi").wake, undefined);
   core.send(T, "rev", "*", "found a loader leak", "finding");
+  core.send(T, "impl", "*", "standup notes posted");
   core.decide(T, "human", "Use seeds 1-3", "");
   assert.equal(await p, null, "still on call until the window ends");
-  // the user's broadcast wakes everyone who's on call; an agent's broadcast doesn't
-  const pi = core.stopWait("s-impl", 5000, never), pr = core.stopWait("s-rev", 5000, never);
-  assert.equal(core.send(T, "planner", "*", "everyone: standup notes posted").wake, undefined);
-  const b = core.send(T, "human", "*", "please check your inboxes!");
-  assert.equal(b.wake.method, "broadcast");
+  // an agent's handoff broadcast wakes everyone else who's on call (not the sender)
+  let pp = core.stopWait("s-plan", 5000, never), pr = core.stopWait("s-rev", 5000, never);
+  const h = core.send(T, "impl", "*", "re-review please: P1 fixed", "handoff");
+  assert.equal(h.wake.method, "broadcast");
+  assert.doesNotMatch(h.wake.note, /impl:/);
+  assert.match((await pp)!, /P1 fixed/); assert.match((await pr)!, /P1 fixed/);
+  core.inbox(T, "planner"); core.inbox(T, "rev");
+  // the user's broadcast wakes everyone who's on call
+  const pi = core.stopWait("s-impl", 5000, never); pr = core.stopWait("s-rev", 5000, never);
+  assert.equal(core.send(T, "human", "*", "please check your inboxes!").wake.method, "broadcast");
   assert.match((await pi)!, /check your inboxes/);
   assert.match((await pr)!, /check your inboxes/);
-  // the lead acting for the user follows the agents' rule (plain msg doesn't wake), not the user's
+  // the lead acting for the user: direct messages wake, fyi doesn't
   core.via = "lead";
-  assert.equal(core.send(T, "human", "impl", "note for later").wake, undefined);
+  assert.equal(core.send(T, "human", "impl", "note for later", "fyi").wake, undefined);
+  assert.ok(core.send(T, "human", "impl", "please rerun with 8192").wake);
   core.via = null;
+});
+
+test("a message to an agent that isn't on call is acted on when its next turn ends; several become one wake", async () => {
+  const { core, T } = setup();
+  core.hookEvent("codex", "UserPromptSubmit", { session_id: "s-plan", cwd: "/repo", prompt: "hi" }); // planner is working
+  const a = core.send(T, "impl", "planner", "first finding");
+  const b = core.send(T, "impl", "planner", "second finding");
+  assert.equal(a.wake.method, "pending"); assert.equal(b.wake.method, "pending");
+  const n = (core.db.prepare("SELECT COUNT(*) n FROM wakes WHERE to_agent='planner'").get() as any).n;
+  assert.equal(n, 1, "coalesced into one wake");
+  assert.match((await core.stopWait("s-plan", 5000, never))!, /2 unread/);
+  // asleep agent: the message waits; when the user reopens it, its turn end delivers the wake instead of going on call
+  core.setStatus(core.agent(T, "planner")!, "asleep");
+  assert.equal(core.send(T, "impl", "planner", "third finding").wake.method, "waiting");
+  core.hookEvent("codex", "UserPromptSubmit", { session_id: "s-plan", cwd: "/repo", prompt: "continue" });
+  assert.match((await core.stopWait("s-plan", 5000, never))!, /third finding/);
+});
+
+test("codex on-call is renewed before the hook's timeout, until on_call_hours runs out", async () => {
+  const { core, T } = setup();
+  core.renewMarginMs = 60;
+  const r = await core.stopWait("s-impl", 200, never);
+  assert.match(r!, /on-call renewal/);
+  assert.equal(core.agent(T, "impl")!.status !== "asleep", true);
+  core.updateSettings(T, { on_call_hours: 0 });
+  assert.equal(await core.stopWait("s-impl", 200, never), null, "window used up: goes to sleep");
+  assert.equal(core.agent(T, "impl")!.status, "asleep");
+  // Claude sessions are never renewed (their wait isn't cut off)
+  assert.equal(await core.stopWait("s-plan", 200, never), null);
 });
