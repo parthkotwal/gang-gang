@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { basename, dirname } from "node:path";
 
-export type Status = "working" | "on_call" | "asleep" | "waiting_permission" | "offline";
+export type Status = "working" | "on_call" | "idle" | "asleep" | "waiting_permission" | "offline";
 
 export interface Team { id: string; name: string; folders: string; source: string | null; created: number; settings: string }
 export interface Agent {
@@ -11,7 +11,7 @@ export interface Agent {
   status: Status; status_text: string | null; last_seen: number; created: number;
   title: string | null; model: string | null; effort: string | null; app: string | null;
   branch: string | null; folders: string | null; meta_at: number | null;
-  approval: string | null; auto_turns: number;
+  approval: string | null; auto_turns: number; wakeable: number;
 }
 export interface Message {
   id: number; team: string; from_agent: string; to_agent: string; kind: string;
@@ -109,6 +109,8 @@ export function openDb(path: string): DatabaseSync {
   ensureColumn(db, "teams", "settings", "TEXT NOT NULL DEFAULT '{}'");
   ensureColumn(db, "agents", "approval", "TEXT");
   ensureColumn(db, "agents", "auto_turns", "INTEGER NOT NULL DEFAULT 0");
+  // v5: per-agent "stay on call after each turn" switch (off = goes idle so you can type to it freely)
+  ensureColumn(db, "agents", "wakeable", "INTEGER NOT NULL DEFAULT 1");
   // v4: the user's lead agent, and "via" labels for things it does on the user's behalf
   ensureColumn(db, "messages", "via", "TEXT");
   ensureColumn(db, "wakes", "via", "TEXT");

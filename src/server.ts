@@ -280,6 +280,12 @@ export function createHub(opts: { dbPath?: string; notify?: (t: string, b: strin
           case "/api/job/kill": return send(res, 200, { ok: jobs.kill(Number(b.id)) });
           case "/api/job/start": return send(res, 200, jobs.start({ team: T, owner: b.owner || HUMAN, name: b.name, cmd: b.cmd, cwd: b.cwd, notify: b.notify, env: b.env }));
           case "/api/agent/remove": core.removeAgent(T, b.name); return send(res, 200, { ok: true });
+          case "/api/agent/wakeable": core.setWakeable(T, b.name, !!b.on); return send(res, 200, { ok: true });
+          case "/api/agent/release": { // end an on-call wait now, without changing the switch
+            const a = core.agent(T, b.name); const w = a?.session_id ? core.waiters.get(a.session_id) : undefined;
+            if (a && w) { core.waiters.delete(a.session_id!); w.resolve(null); core.setStatus(a, "asleep"); }
+            return send(res, 200, { ok: !!w });
+          }
           case "/api/task/add": return send(res, 200, core.addTask(T, HUMAN, b));
           case "/api/task/update": return send(res, 200, core.updateTask(T, HUMAN, Number(b.id), b));
           case "/api/decision/add": return send(res, 200, core.decide(T, HUMAN, b.title, b.body ?? "", b.supersedes ?? null));

@@ -217,6 +217,15 @@ export class Core {
     } catch { /* metadata is best-effort */ }
   }
 
+  setWakeable(team: string, name: string, on: boolean) {
+    const a = this.agent(team, name);
+    if (!a) throw new Error(`no agent "${name}"`);
+    this.db.prepare("UPDATE agents SET wakeable=? WHERE team=? AND name=?").run(on ? 1 : 0, team, name);
+    this.activity(team, "status", HUMAN, name, on ? `turned on-call back on for ${name}` : `turned on-call off for ${name}: it goes idle after each turn`);
+    // switching off releases a thread that's on call right now, so the user can type to it
+    if (!on && a.session_id) { const w = this.waiters.get(a.session_id); if (w) { this.waiters.delete(a.session_id); w.resolve(null); this.setStatus(a, "idle"); } }
+  }
+
   removeAgent(team: string, name: string) {
     this.db.prepare("DELETE FROM agents WHERE team=? AND name=?").run(team, name);
     this.db.prepare("UPDATE claims SET released=? WHERE team=? AND agent=? AND released IS NULL").run(now(), team, name);
@@ -376,6 +385,8 @@ export class Core {
     if (!a) return Promise.resolve(null);
     this.clearApproval(a);
     if (this.holdReason(a.team) && !this.pendingWakes(a).some((w) => w.from_agent === HUMAN)) { this.setStatus(a, "asleep"); return Promise.resolve(null); }
+    // on-call switched off for this agent: end the turn normally (a wake already waiting is still delivered)
+    if (!a.wakeable && !this.pendingWakes(a).length) { this.setStatus(a, "idle"); return Promise.resolve(null); }
     const prev = this.waiters.get(sid);
     if (prev) { this.waiters.delete(sid); prev.resolve(null); }
     return new Promise((resolve) => {

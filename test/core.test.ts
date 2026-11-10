@@ -405,3 +405,22 @@ test("lead: heads-up ignores the lead's own actions", () => {
   run("task_add", { title: "rerun with 8192", owner: "impl" });
   assert.equal(core.hookEvent("claude", "UserPromptSubmit", { session_id: "s-lead", prompt: "hi" }).context ?? null, null);
 });
+
+test("on-call switch: off → idle after each turn (typing works), still delivers a waiting wake; switching off releases", async () => {
+  const { core, T } = setup();
+  const waiting = core.stopWait("s-impl", 5000, never);
+  assert.equal(core.agent(T, "impl")!.status, "on_call");
+  core.setWakeable(T, "impl", false);
+  assert.equal(await waiting, null, "switching off releases the current on-call wait");
+  assert.equal(core.agent(T, "impl")!.status, "idle");
+  assert.equal(await core.stopWait("s-impl", 5000, never), null, "no on-call while off");
+  assert.equal(core.agent(T, "impl")!.status, "idle");
+  assert.equal(core.wake(T, "planner", "impl", "x").method, "notified", "idle agents can't be resumed remotely");
+  core.hookEvent("codex", "PostToolUse", { session_id: "s-impl", cwd: "/repo" });
+  core.wake(T, "human", "impl", "when you finish, look at #3");
+  assert.match((await core.stopWait("s-impl", 5000, never))!, /look at #3/, "a wake sent while it worked is still delivered at turn end");
+  core.setWakeable(T, "impl", true);
+  const again = core.stopWait("s-impl", 5000, never);
+  assert.equal(core.agent(T, "impl")!.status, "on_call");
+  core.wake(T, "human", "impl", "go"); await again;
+});
