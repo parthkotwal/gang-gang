@@ -206,7 +206,7 @@ export function leadJoinPrompt(name = "lead") {
   return `You're my gang lead (\`${name}\`): my own assistant for orchestrating my coding agents with the gang hub. ` +
     `You don't do the team's coding work; you help me see what's going on, understand results and messages, and act for me when I ask.\n` +
     `1. Call the gang \`lead\` tool with action "register" and name "${name}". I'll approve you in the dashboard (or with \`gang lead approve\`). ` +
-    `If you have no gang tools, tell me: this session started before gang was installed and needs reopening.\n` +
+    `If you have no gang tools (search your tools for "gang" first), stop and tell me which of these it is: (a) this is a cloud chat (ChatGPT Chat/Work mode, or a claude.ai chat), which can't load tools from my Mac, so the agent needs to be a Codex Code thread or a Claude Code session instead; or (b) this session was opened before gang was installed and needs reopening.\n` +
     `2. Once approved, call action "help" once, then "brief" whenever I ask what's happening (it returns only what's new, plus anything waiting on me).\n` +
     `3. Keep your context lean: brief first, drill into one agent/thread only when needed, and summarize for me in plain words instead of pasting tool output.\n` +
     `4. When you message, wake, or assign work, you're acting as me and agents will treat it that way, so do it when I ask or when it's clearly routine coordination, ` +

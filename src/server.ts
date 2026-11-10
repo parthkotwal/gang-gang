@@ -25,8 +25,7 @@ export function joinPrompt(p: { team: string; name: string; role: string; existi
   return `Join my gang team "${p.team}" as \`${p.name}\` (role: ${p.role}). I (the user) set up the gang hub so the agents on this ` +
     `project can coordinate without me relaying messages.\n` +
     `1. Call the gang \`register\` tool with team "${p.team}", name "${p.name}", role "${p.role}". It returns your teammates, ` +
-    `team decisions, open tasks and file claims. If you have no gang tools, tell me: this session started before gang was ` +
-    `installed and needs to be reopened.\n` +
+    `team decisions, open tasks and file claims. If you have no gang tools (search your tools for "gang" first), stop and tell me which of these it is: (a) this is a cloud chat (ChatGPT Chat/Work mode, or a claude.ai chat), which can't load tools from my Mac, so the agent needs to be a Codex Code thread or a Claude Code session instead; or (b) this session was opened before gang was installed and needs reopening.\n` +
     (p.existing
       ? `2. Keep everything you've done so far in this session. Right after registering, \`post_status\` a one-line summary of ` +
         `what you're working on, and \`post_finding\` anything teammates should know from your work so far.\n`
