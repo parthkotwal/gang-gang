@@ -27,8 +27,22 @@ export async function runHook(runtime: string, event: string) {
 
   if (event === "Stop") {
     // Claude: async+asyncRewake hook — exit 2 wakes an idle session. Codex: blocking "on call" hook.
-    const timeout_ms = runtime === "claude" ? 8 * 3600_000 : 3_500_000;
-    const r = await post("/stop-wait", { runtime, payload, timeout_ms }, timeout_ms + 60_000);
+    const total = runtime === "claude" ? 8 * 3600_000 : 3_500_000;
+    const deadline = Date.now() + total;
+    let r: any = null;
+    let connectedOnce = false, downSince = 0;
+    // If the hub goes away mid-wait (update, crash, login restart), reconnect instead of dropping off call.
+    // If it was never reachable, fail open right away so the agent's turn isn't held up.
+    while (Date.now() < deadline) {
+      const started = Date.now();
+      r = await post("/stop-wait", { runtime, payload, timeout_ms: deadline - Date.now() }, deadline - Date.now() + 60_000);
+      if (r) break;                                   // the hub answered: woken, released, or window over
+      // a long-lived request that died means the hub restarted under us; start counting the outage now
+      if (Date.now() - started > 1500) { connectedOnce = true; downSince = Date.now(); }
+      if (!connectedOnce) return 0;
+      if (Date.now() - downSince > 90_000) return 0;  // hub really gone: give up quietly
+      await new Promise((res) => setTimeout(res, 2000));
+    }
     if (!r?.text) return 0;
     if (runtime === "claude") { process.stderr.write(r.text + "\n"); return 2; }
     process.stdout.write(JSON.stringify({ decision: "block", reason: r.text }));

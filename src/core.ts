@@ -333,7 +333,8 @@ export class Core {
       method = "pending";
     } else {
       method = "notified";
-      this.notify(`gang: ${from} needs ${to}`, `${oneLine(reason, 140)} — open ${to}'s thread to wake it.`);
+      // no point notifying the user about a wake they sent themselves (from the dashboard or CLI)
+      if (from !== HUMAN || this.via) this.notify(`gang: ${from} needs ${to}`, `${oneLine(reason, 140)} — open ${to}'s thread to wake it.`);
       this.db.prepare("UPDATE wakes SET method='notified' WHERE id=?").run(wakeId);
     }
     // the message activity row already exists; tag it as a wake
@@ -341,7 +342,9 @@ export class Core {
     const note = {
       on_call: `${to} was on call and has been woken.`,
       pending: `${to} is busy; it sees a notice at its next tool call and will be woken when its turn ends.`,
-      notified: `${to} is asleep; the user was notified to wake it. Your message is in its inbox.`,
+      notified: from === HUMAN && !this.via
+        ? `${to} is asleep (not listening for wakes), so it can't be resumed from here. Your message is in its inbox: open its thread in ${target.app ?? "its app"} and send anything to resume it.`
+        : `${to} is asleep; the user was notified to wake it. Your message is in its inbox.`,
     }[method];
     return { delivered: method === "on_call", method, note };
   }

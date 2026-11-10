@@ -610,10 +610,17 @@ async function sendCompose() {
 }
 function composeTo(name) { setTab("overview"); setTimeout(() => { $("cTo").value = name; $("cBody").focus(); }, 0); }
 async function wakeAgent(name) {
-  openDialog(`Wake ${name}`, `<p class="muted" style="margin-top:0">${esc(name)} gets this as a message and, if it's on call, resumes right away.</p>
+  const ag = agentByName(name);
+  const asleep = ag && (ag.status === "asleep" || ag.status === "offline");
+  openDialog(`Wake ${name}`, (asleep
+    ? `<div class="approval" style="margin-top:0"><b>${esc(name)} is asleep</b>, so it isn't listening for wakes and can't be resumed from here. Your message will wait in its inbox. To resume it, open its thread in ${esc(appLabel(ag))}${ag.title ? ` (“${esc(ag.title)}”)` : ""} and send anything, e.g. “check your gang inbox”.</div>`
+    : `<p class="muted" style="margin-top:0">${esc(name)} gets this as a message and, if it's on call, resumes right away.</p>`) + `
     <textarea id="wReason" rows="3" style="width:100%">Please check your gang inbox.</textarea>`,
     `<button class="primary" id="wGo">Wake</button>`);
-  $("wGo").onclick = async () => { const r = await api("/api/wake", { to: name, reason: $("wReason").value }); dlg.close(); toast(r.note); refresh(); };
+  $("wGo").onclick = async () => {
+    const r = await api("/api/wake", { to: name, reason: $("wReason").value }); dlg.close();
+    toast(r.method === "notified" ? `${name} is asleep: message left in its inbox. Open its thread to resume it.` : r.note); refresh();
+  };
 }
 async function removeAgent(name) { if (confirm(`Remove ${name} from the team? Its session keeps running; it just leaves the gang.`)) { await api("/api/agent/remove", { name }); refresh(); } }
 async function killJob(id) { if (confirm(`Stop job #${id}?`)) { await api("/api/job/kill", { id }); refresh(); } }
