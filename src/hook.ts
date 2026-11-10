@@ -27,7 +27,8 @@ export async function runHook(runtime: string, event: string) {
 
   if (event === "Stop") {
     // Claude: async+asyncRewake hook — exit 2 wakes an idle session. Codex: blocking "on call" hook.
-    const total = runtime === "claude" ? 8 * 3600_000 : 3_500_000;
+    // Codex kills the hook at its configured timeout (3600 s); tests shrink this with GANG_CODEX_WAIT_MS
+    const total = runtime === "claude" ? 8 * 3600_000 : Number(process.env.GANG_CODEX_WAIT_MS ?? 3_500_000);
     const deadline = Date.now() + total;
     let r: any = null;
     let connectedOnce = false, downSince = 0;

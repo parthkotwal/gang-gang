@@ -1,0 +1,247 @@
+// Regression scenarios replaying what actually went wrong on a live team (messages #26–#53 in the user's hub, Nov 9–10).
+// Everything runs through the real hub process, the real MCP shim (posing as Codex / Claude) and the real hook script,
+// exactly as the desktop apps run them. Nothing calls Core directly.
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
+import { mkdtempSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+
+const CLI = resolve(import.meta.dirname, "../src/cli.ts");
+const HOME = mkdtempSync(join(tmpdir(), "gang-scn-"));
+const WORK = realpathSync(mkdtempSync(join(tmpdir(), "gang-scn-repo-")));
+const PORT = "7795";
+const URL = `http://127.0.0.1:${PORT}`;
+// The hub renews a Codex on-call wait this long before the hook's deadline (production: 90 s before ~58 min).
+const env = { ...process.env, GANG_HOME: HOME, GANG_PORT: PORT, GANG_NO_NOTIFY: "1", GANG_RENEW_MARGIN_MS: "500" } as Record<string, string>;
+let daemon: ChildProcess;
+let codex: Client, claude: Client;
+const hooks = new Set<ChildProcess>();
+let TEAM = "";
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+async function mcp(name: string) {
+  const c = new Client({ name, version: "1.0" });
+  await c.connect(new StdioClientTransport({ command: process.execPath, args: ["--no-warnings", CLI, "mcp"], cwd: WORK, env }));
+  return c;
+}
+/** Call a gang tool as the Codex agent whose thread id is `sid` (or as the Claude client when sid is null). */
+async function as(sid: string | null, name: string, args: object) {
+  const c = sid ? codex : claude;
+  const r: any = await c.callTool({ name, arguments: args as any, ...(sid ? { _meta: { "x-codex-turn-metadata": { session_id: sid } } } : {}) });
+  const text = r.content[0].text;
+  if (r.isError) throw new Error(text);
+  try { return JSON.parse(text); } catch { return text; }
+}
+/** Run the real hook script. `waitMs` shrinks the Codex Stop hook's ~1 h window. */
+function hook(runtime: string, event: string, payload: object, waitMs = 60_000) {
+  return new Promise<{ code: number; out: string; err: string; ms: number }>((res) => {
+    const t0 = Date.now();
+    const p = spawn(process.execPath, ["--no-warnings", CLI, "hook", runtime, event], { env: { ...env, GANG_CODEX_WAIT_MS: String(waitMs) } });
+    hooks.add(p);
+    let out = "", err = "";
+    p.stdout.on("data", (d) => (out += d));
+    p.stderr.on("data", (d) => (err += d));
+    p.on("exit", (code) => { hooks.delete(p); res({ code: code ?? -1, out, err, ms: Date.now() - t0 }); });
+    p.stdin.end(JSON.stringify({ cwd: WORK, ...payload }));
+  });
+}
+/** A Codex turn ending: returns the hook result once it resolves (or "still waiting" after `within` ms). */
+async function stop(sid: string, within: number, waitMs = 60_000) {
+  const p = hook("codex", "Stop", { session_id: sid }, waitMs);
+  const r = await Promise.race([p, sleep(within).then(() => null)]);
+  return { result: r, pending: p };
+}
+const reason = (r: { out: string } | null) => (r?.out ? JSON.parse(r.out).reason as string : null);
+const post = async (path: string, b: object) => (await fetch(URL + path, { method: "POST", body: JSON.stringify({ team: TEAM, ...b }) })).json();
+const state = async () => (await fetch(`${URL}/api/state?team=${encodeURIComponent(TEAM)}`)).json();
+const status = async (name: string) => (await state()).agents.find((a: any) => a.name === name).status;
+const prompt = (sid: string, text: string) => hook("codex", "UserPromptSubmit", { session_id: sid, prompt: text });
+const toolUse = (sid: string) => hook("codex", "PostToolUse", { session_id: sid, tool_name: "shell", tool_input: { command: "ls" } });
+/** Wait until `name` is on call (its Stop hook is parked on the hub). */
+async function onCall(name: string) {
+  for (let i = 0; i < 40; i++) { if (await status(name) === "on_call") return; await sleep(50); }
+  assert.fail(`${name} never went on call (status ${await status(name)})`);
+}
+async function drain(sid: string) { await as(sid, "inbox", {}); }
+
+before(async () => {
+  daemon = spawn(process.execPath, ["--no-warnings", CLI, "daemon"], { env, stdio: "ignore" });
+  for (let i = 0; i < 50; i++) { try { if ((await fetch(`${URL}/health`)).ok) break; } catch {} await sleep(100); }
+  TEAM = (await post("/api/teams/create", { name: "Evals", folders: [WORK] })).id;
+  codex = await mcp("codex-mcp-client");
+  claude = await mcp("claude-code");
+  for (const [sid, name, role] of [["cx-plan", "planner-1", "planner"], ["cx-impl", "impl-1", "implementer"],
+    ["cx-rev", "reviewer-1", "reviewer"], ["cx-exp", "explorer-1", "researcher"]])
+    await as(sid, "register", { team: "Evals", name, role });
+  const r = await as(null, "register", { team: "Evals", name: "notes-1", role: "researcher" });
+  await hook("claude", "PostToolUse", { session_id: "cl-notes", tool_name: "mcp__gang__register", tool_input: { name: "notes-1" },
+    tool_response: [{ type: "text", text: JSON.stringify(r) }] });
+});
+after(async () => {
+  for (const p of hooks) p.kill();
+  await codex?.close(); await claude?.close(); daemon?.kill();
+});
+
+test("#40–46: a plain `send` (no kind) to an on-call teammate wakes it", async () => {
+  const { pending } = await stop("cx-plan", 0); await onCall("planner-1");
+  const s = await as("cx-impl", "send", { to: "planner-1", body: "Prerequisite audit: no Docker daemon, no gcloud CLI, no EVALS_WORLD_IMAGE" });
+  assert.match(s.note, /woken/, `sender is told the recipient was woken (got: ${s.note})`);
+  const r = await pending;
+  assert.match(reason(r)!, /woken by impl-1[\s\S]*Docker daemon/, "planner's Codex thread resumes with impl-1's message");
+  await drain("cx-plan");
+});
+
+test("#40–46: a burst of messages to a busy teammate is acted on when its turn ends (one wake, not four)", async () => {
+  await prompt("cx-plan", "keep planning"); await toolUse("cx-plan");
+  assert.equal(await status("planner-1"), "working");
+  const notes = [];
+  for (const body of ["audit: no docker", "image built: marketplace-smoke:local", "source path: copy.bara.sky", "gh: repo not found"])
+    notes.push((await as("cx-impl", "send", { to: "planner-1", body })).note);
+  assert.ok(notes.every((n) => /busy|turn ends/.test(n)), `sender told it lands at turn end: ${notes.join(" | ")}`);
+  const wakes = (await state()).activity.filter((a: any) => a.kind === "wake_limited");
+  assert.equal(wakes.length, 0, "no wake was rate-limited away");
+  // planner finishes its turn without having read them → the Stop hook immediately continues it with all four
+  const { result } = await stop("cx-plan", 3000);
+  assert.ok(result, "Stop hook returned right away instead of going on call");
+  assert.match(reason(result)!, /4 unread/);
+  await drain("cx-plan");
+});
+
+test("…but if the agent already read them during its turn, it just goes back on call (no pointless extra turn)", async () => {
+  await prompt("cx-plan", "go"); await toolUse("cx-plan");
+  await as("cx-impl", "send", { to: "planner-1", body: "one more thing: the image tag is :local" });
+  await drain("cx-plan");
+  const { result, pending } = await stop("cx-plan", 400);
+  assert.equal(result, null, "still waiting on call");
+  await onCall("planner-1");
+  await post("/api/wake", { to: "planner-1", reason: "test cleanup" }); await pending; await drain("cx-plan");
+});
+
+test("#47/48: explorer's mapping sent while impl was mid-turn is delivered when impl's turn ends", async () => {
+  await prompt("cx-impl", "build the image"); await toolUse("cx-impl");
+  await as("cx-exp", "send", { to: "impl-1", body: "Read-only mapping: evals dcdf0cce lacks the generic workload adapter" });
+  // impl sees a [gang] notice at its next tool call…
+  const n = await toolUse("cx-impl");
+  assert.match(n.out + n.err, /unread team message/);
+  // …and if it doesn't act on it, the turn end resumes it instead of parking it on call
+  const { result } = await stop("cx-impl", 3000);
+  assert.match(reason(result)!, /workload adapter|1 unread/);
+  await drain("cx-impl");
+});
+
+test("#50/51: your question to an asleep agent is acted on as soon as you reopen it — no second 'check your inbox' needed", async () => {
+  // explorer's on-call window ran out (on_call_hours 0 → no renewal) → asleep
+  await post("/api/teams/settings", { settings: { on_call_hours: 0 } });
+  const { result: expired } = await stop("cx-exp", 4000, 1500);
+  assert.ok(expired && !expired.out, "window ended without a continuation");
+  assert.equal(await status("explorer-1"), "asleep");
+  await post("/api/teams/settings", { settings: { on_call_hours: 8 } });
+  const s = await post("/api/send", { to: "explorer-1", body: "Please do a narrow read-only follow-up on the two live-run unknowns", kind: "question" });
+  assert.match(JSON.stringify(s), /asleep|isn't on call|open/i, "you're told it's asleep");
+  // you type anything into its Codex thread; it answers that and ends its turn
+  await prompt("cx-exp", "hey");
+  const { result } = await stop("cx-exp", 3000);
+  assert.match(reason(result)!, /narrow read-only follow-up/, "the turn end hands it your question");
+  await drain("cx-exp");
+});
+
+test("#27/35: a handoff broadcast wakes every other on-call teammate, not the sender; a finding broadcast wakes nobody", async () => {
+  // reviewer-1 is mid-turn (it's the one sending); the other three are on call
+  const p = (await stop("cx-plan", 0)).pending, i = (await stop("cx-impl", 0)).pending, e = (await stop("cx-exp", 0)).pending;
+  for (const a of ["planner-1", "impl-1", "explorer-1"]) await onCall(a);
+  await prompt("cx-rev", "post your review");
+  await as("cx-rev", "post_finding", { text: "loader leak in dataloader.py" });
+  await as("cx-rev", "send", { to: "*", body: "fyi: standup notes are posted", kind: "fyi" });
+  await sleep(300);
+  for (const a of ["planner-1", "impl-1", "explorer-1"]) assert.equal(await status(a), "on_call", `${a} not woken by a finding/fyi`);
+  const h = await as("cx-rev", "send", { to: "*", body: "Review result: [P1] use a runner-supported world image key", kind: "handoff" });
+  for (const r of await Promise.all([p, i, e])) assert.match(reason(r)!, /P1/);
+  assert.doesNotMatch(h.note, /reviewer-1:/, "the sender isn't woken by its own broadcast");
+  // the reviewer's own turn end doesn't bounce back to it either
+  const { result, pending } = await stop("cx-rev", 400);
+  assert.equal(result, null); await onCall("reviewer-1");
+  await post("/api/wake", { to: "reviewer-1", reason: "cleanup" }); await pending;
+  for (const sid of ["cx-plan", "cx-impl", "cx-exp", "cx-rev"]) await drain(sid);
+  await as(null, "inbox", {}); // notes-1 (Claude) got the handoff too
+});
+
+test("a plain fyi to one teammate does not wake it", async () => {
+  const { pending } = await stop("cx-plan", 0); await onCall("planner-1");
+  await as("cx-impl", "send", { to: "planner-1", body: "lint is clean", kind: "fyi" });
+  await sleep(300);
+  assert.equal(await status("planner-1"), "on_call");
+  await post("/api/wake", { to: "planner-1", reason: "cleanup" }); await pending; await drain("cx-plan");
+});
+
+test("'agents fall asleep after ~1 h': Codex on-call is renewed with a one-line turn, then a real message still wakes it", async () => {
+  // hook window 1.5 s stands in for Codex's ~1 h; the hub renews 0.5 s before it ends
+  const before = (await state()).agents.find((a: any) => a.name === "impl-1").auto_turns;
+  const first = await stop("cx-impl", 4000, 1500);
+  assert.match(reason(first.result)!, /on-call renewal/, "renewed instead of falling asleep");
+  assert.ok(first.result!.ms < 1500, "renewed before the hook's own deadline");
+  // the agent replies "on call" and its turn ends again → back on call
+  const second = await stop("cx-impl", 0, 1500);
+  await onCall("impl-1");
+  await as("cx-plan", "send", { to: "impl-1", body: "Assigned you task #5: run the live marketplace workload" });
+  assert.match(reason(await second.pending)!, /task #5/);
+  const after = (await state()).agents.find((a: any) => a.name === "impl-1").auto_turns;
+  assert.equal(after, before + 1, "renewals don't use up the autonomy budget; only the real wake counts");
+  await drain("cx-impl");
+});
+
+test("renewals stop after on_call_hours since the last real turn (renewals don't extend it)", async () => {
+  await post("/api/teams/settings", { settings: { on_call_hours: 2.5 / 3600 } }); // 2.5 s
+  await prompt("cx-rev", "review"); // a real turn starts the window
+  let renewals = 0, last: any;
+  for (let k = 0; k < 6; k++) {
+    last = (await stop("cx-rev", 4000, 1500)).result;
+    if (!reason(last)) break;
+    renewals++;
+  }
+  assert.ok(renewals >= 1 && renewals <= 3, `renewed ${renewals}x within the window, then stopped`);
+  assert.equal(await status("reviewer-1"), "asleep");
+  await post("/api/teams/settings", { settings: { on_call_hours: 8 } });
+});
+
+test("no renewals while the team is paused, or when you switched the agent's on-call off", async () => {
+  await post("/api/agent/wakeable", { name: "explorer-1", on: false });
+  const off = await stop("cx-exp", 4000, 1500);
+  assert.ok(off.result && !off.result.out, "on-call off: the turn just ends");
+  assert.equal(await status("explorer-1"), "idle");
+  await post("/api/agent/wakeable", { name: "explorer-1", on: true });
+  await post("/api/teams/settings", { settings: { paused: true } });
+  const paused = await stop("cx-exp", 4000, 1500);
+  assert.ok(paused.result && !paused.result.out);
+  await post("/api/teams/settings", { settings: { paused: false } });
+});
+
+test("Claude agents are never sent renewals (their wake-up hook isn't cut off)", async () => {
+  const p = hook("claude", "Stop", { session_id: "cl-notes" }, 1500);
+  const r = await Promise.race([p, sleep(2500).then(() => null)]);
+  assert.equal(r, null, "still waiting after Codex's window would have ended");
+  await as("cx-plan", "send", { to: "notes-1", body: "please summarize decision #2" });
+  const done = await p;
+  assert.equal(done.code, 2);
+  assert.match(done.err, /summarize decision #2/);
+});
+
+test("a message that hits the wake limit isn't silently dropped: you're told, and the agent still sees it", async () => {
+  await post("/api/teams/settings", { settings: { wake_limit_per_agent: 1 } });
+  const { pending } = await stop("cx-rev", 0); await onCall("reviewer-1");
+  await as("cx-impl", "send", { to: "reviewer-1", body: "first: fixed your P1" });
+  await pending; await drain("cx-rev");
+  await prompt("cx-rev", "x"); await toolUse("cx-rev");
+  const s = await as("cx-impl", "send", { to: "reviewer-1", body: "second: also fixed the P2" });
+  assert.match(s.note, /limit|held|not woken/i, `sender is told (got: ${s.note})`);
+  const st = await state();
+  const mine = JSON.stringify(st.messages.filter((m: any) => m.to_agent === "human"));
+  assert.match(mine, /reviewer-1 has had 1 wakes[\s\S]*next tool call/, "you get an inbox note naming who was held");
+  const n = await toolUse("cx-rev");
+  assert.match(n.out + n.err, /also fixed the P2/, "reviewer-1 still sees the message at its next tool call");
+  await drain("cx-rev");
+  await post("/api/teams/settings", { settings: { wake_limit_per_agent: 12 } });
+});

@@ -355,9 +355,13 @@ export class Core {
       const count = (sql: string, ...a: any[]) => (this.db.prepare(sql).get(...a) as { n: number }).n;
       const hour = now() - 3600_000;
       if (count("SELECT COUNT(*) n FROM wakes WHERE team=? AND to_agent=? AND exempt=0 AND created > ?", team, to, hour) >= st.wake_limit_per_agent)
-        return held("rate_limited", `${to} already received ${st.wake_limit_per_agent} wakes this hour`);
+        return held("rate_limited", `${to} already received ${st.wake_limit_per_agent} wakes this hour`,
+          `${to} has had ${st.wake_limit_per_agent} wakes from teammates this hour, so ${from}'s message didn't wake it. ` +
+          `It sees the message at its next tool call; wake it yourself if it should act now.`);
       if (count("SELECT COUNT(*) n FROM wakes WHERE team=? AND from_agent=? AND exempt=0 AND created > ?", team, from, hour) >= st.wake_limit_per_sender)
-        return held("rate_limited", `${from} already sent ${st.wake_limit_per_sender} wakes this hour`);
+        return held("rate_limited", `${from} already sent ${st.wake_limit_per_sender} wakes this hour`,
+          `${from} has sent ${st.wake_limit_per_sender} wakes this hour, so its message to ${to} didn't wake it. ` +
+          `${to} sees it at its next tool call; wake it yourself if it should act now.`);
       const half = now() - 1800_000;
       const ab = count("SELECT COUNT(*) n FROM wakes WHERE team=? AND from_agent=? AND to_agent=? AND created > ?", team, from, to, half);
       const ba = count("SELECT COUNT(*) n FROM wakes WHERE team=? AND from_agent=? AND to_agent=? AND created > ?", team, to, from, half);

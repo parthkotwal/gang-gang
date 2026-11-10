@@ -48,6 +48,7 @@ function findCodex(): string {
 
 export function createHub(opts: { dbPath?: string; notify?: (t: string, b: string) => void; metaReader?: any } = {}) {
   const core = new Core(openDb(opts.dbPath ?? DB_PATH), { notify: opts.notify, metaReader: opts.metaReader });
+  if (process.env.GANG_RENEW_MARGIN_MS) core.renewMarginMs = Number(process.env.GANG_RENEW_MARGIN_MS); // tests
   const jobs = new Jobs(core);
   // A fresh hub has no live Stop-hook connections, so nobody is really on call.
   core.db.prepare("UPDATE agents SET status='asleep' WHERE status='on_call'").run();
