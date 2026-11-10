@@ -44,7 +44,7 @@ export async function runMcp() {
   tool("team", "List teammates with their status (working / on_call / asleep / waiting_permission), focus, and unread counts, plus running jobs.", {});
   tool("inspect", "Look at a teammate's recent work: digest (last request, last reply, files touched, recent actions, findings, jobs) or a timeline of events from their transcript.",
     { agent: z.string(), view: z.enum(["digest", "timeline"]).optional(), limit: z.number().int().optional() });
-  tool("send", "Send a message to a teammate (or '*' for everyone, or 'human' for the user). Does not wake them; they see a notice at their next tool call.",
+  tool("send", "Send a message to a teammate (or '*' for everyone, or 'human' for the user). kind question/answer/handoff wakes the recipient if it's waiting (or when its turn ends); plain messages (kind msg) don't, and it sees them at its next tool call. Broadcasts never wake.",
     { to: z.string(), body: z.string(), kind: z.enum(["msg", "question", "answer", "handoff", "decision"]).optional(),
       reply_to: z.number().int().optional().describe("message id you are replying to") });
   tool("inbox", "Read (and mark read) your unread team messages.", {});

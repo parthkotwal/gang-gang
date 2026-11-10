@@ -30,7 +30,9 @@ run long jobs. Agents keep running in the apps you already use. gang only observ
 Delivery and waking:
 - Hooks add a short `[gang]` notice at an agent's next tool call. Claude agents are woken by a background `Stop` hook;
   Codex agents wait "on call" after each turn. Neither spends tokens while waiting.
-- `send` never wakes anyone. `wake` is rate-limited (4 per agent per hour) and shown on the dashboard.
+- Messages that need a reply wake their recipient if it's on call (or as soon as its turn ends): questions, answers,
+  handoffs, task assignments, and anything you send. Plain FYI messages, findings and decisions don't. Wakes are
+  rate-limited (12 per agent per hour) and shown on the dashboard.
 
 ## Start
 Requires Node ≥ 24 (TypeScript runs directly; no build step).
@@ -79,7 +81,7 @@ prompt for you.
 | | default |
 |---|---|
 | Autonomous turns: times an agent can be woken by teammates or jobs before it needs you (talking to it resets the count) | 10 |
-| Wakes an agent can receive / send per hour | 4 / 8 |
+| Wakes an agent can receive / send per hour | 12 / 20 |
 | Ping-pong: two agents waking each other this many times each in 30 min holds the pair and alerts you | 3 |
 | Messages an agent can send per 10 min | 40 |
 | Running jobs per team; maximum job runtime | 4; off |

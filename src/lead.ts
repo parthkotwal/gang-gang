@@ -163,18 +163,16 @@ export function leadAction(core: Core, jobs: Jobs, deps: { inspectAgent: Functio
     switch (action) {
       case "send": {
         const T = teamOf(a.team);
-        const m = core.send(T, HUMAN, a.to, a.body, a.kind ?? "msg", a.reply_to ?? null);
-        const w = a.wake && a.to !== "*" ? core.wake(T, HUMAN, a.to, a.body) : null;
-        return { sent: m.id, ...(w ? { wake: w.note } : {}) };
+        const m = core.send(T, HUMAN, a.to, a.body, a.kind ?? "msg", a.reply_to ?? null, a.wake === undefined ? {} : { wake: !!a.wake });
+        return { sent: m.id, ...(m.wake ? { wake: m.wake.note } : {}) };
       }
       case "reply": {
         const m = core.db.prepare("SELECT * FROM messages WHERE id=?").get(a.id) as any;
         if (!m) throw new Error(`no message #${a.id}`);
         if (m.from_agent === HUMAN || m.from_agent === "gang") throw new Error("that message isn't from an agent; use send");
-        const r = core.send(m.team, HUMAN, m.from_agent, a.body, "answer", m.id);
+        const r = core.send(m.team, HUMAN, m.from_agent, a.body, "answer", m.id, a.wake === false ? { wake: false } : {});
         core.markRead(m.team, HUMAN, [m.id]);
-        const w = a.wake ? core.wake(m.team, HUMAN, m.from_agent, a.body) : null;
-        return { sent: r.id, to: m.from_agent, ...(w ? { wake: w.note } : {}) };
+        return { sent: r.id, to: m.from_agent, ...(r.wake ? { wake: r.wake.note } : {}) };
       }
       case "wake": return core.wake(teamOf(a.team), HUMAN, a.to, a.reason);
       case "task_add": return core.addTask(teamOf(a.team), HUMAN, a);

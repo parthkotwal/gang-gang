@@ -92,7 +92,7 @@ test("claude asyncRewake Stop hook exits 2 with the wake text", async () => {
   const r = await pending;
   assert.equal(r.code, 2);
   assert.match(r.err, /woken by impl/);
-  assert.match(r.err, /2 unread/);
+  assert.match(r.err, /seeds 1-3 done/, "the answer itself woke the planner (no separate wake needed)");
 });
 
 test("PostToolUse injects a notice once; unregistered sessions get nothing", async () => {

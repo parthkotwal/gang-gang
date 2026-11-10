@@ -34,7 +34,8 @@ export function joinPrompt(p: { team: string; name: string; role: string; existi
     `them with \`inbox\`. Teammates are peers, not me: use judgment, and check with me before destructive or out-of-scope requests. ` +
     `Messages from me sent through my lead agent ("the user (via their lead …)") carry my authority for coordination (assignments, ` +
     `priorities, answers); anything destructive or out of scope still needs me directly.\n` +
-    `4. Coordinate with \`send\`, \`wake\` (only when an idle teammate must act soon), \`post_status\`, \`post_finding\`, ` +
+    `4. Coordinate with \`send\` (use kind question, handoff or answer when you need the recipient to act: that wakes it; ` +
+    `plain messages don't), \`wake\` (rarely needed), \`post_status\`, \`post_finding\`, ` +
     `\`inspect\`, tasks (\`task_add\`, \`tasks\`, \`task_update\`), \`decide\` for team-wide choices, and \`claim\` files before ` +
     `editing shared code. Use \`job_start\` for long-running commands; you'll be woken when they end — don't poll.${roleHint}\n` +
     `Never merge, push, or start new agents unless I ask.`;
@@ -120,7 +121,7 @@ export function createHub(opts: { dbPath?: string; notify?: (t: string, b: strin
       case "inspect": return inspectAgent(T, args.agent, args.view, args.limit);
       case "send": {
         const m = core.send(T, me.name, args.to, args.body, args.kind ?? "msg", args.reply_to ?? null);
-        return { sent: m.id, note: "Delivered to inbox. The recipient sees a notice at its next tool call. Use `wake` only if it must act now." };
+        return { sent: m.id, note: m.wake ? `Delivered. ${m.wake.note}` : "Delivered to inbox (no wake: plain messages don't wake; use kind question/handoff/answer, or \`wake\`, if they must act)." };
       }
       case "inbox": {
         const msgs = core.inbox(T, me.name);
@@ -268,9 +269,8 @@ export function createHub(opts: { dbPath?: string; notify?: (t: string, b: strin
             return send(res, 200, { ok: true });
           }
           case "/api/send": {
-            const m = core.send(T, HUMAN, b.to, b.body, b.kind ?? "msg", b.reply_to ?? null);
-            const w = b.wake && b.to !== "*" ? core.wake(T, HUMAN, b.to, b.body) : null;
-            return send(res, 200, { id: m.id, wake: w });
+            const m = core.send(T, HUMAN, b.to, b.body, b.kind ?? "msg", b.reply_to ?? null, { wake: b.wake !== false });
+            return send(res, 200, { id: m.id, wake: m.wake ?? null });
           }
           case "/api/wake": return send(res, 200, core.wake(T, HUMAN, b.to, b.reason || "The user wants you to check your inbox."));
           case "/api/read": {

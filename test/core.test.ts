@@ -68,6 +68,7 @@ test("claude session binds via PostToolUse of register (team_id in tool response
 
 test("wakes: on-call release, pending until stop, notify when asleep, rate limit", async () => {
   const { core, T, notes } = setup();
+  core.updateSettings(T, { wake_limit_per_agent: 4 });
   const p = core.stopWait("s-impl", 5000, never);
   assert.equal(core.agent(T, "impl")!.status, "on_call");
   assert.equal(core.wake(T, "planner", "impl", "loader fixed").method, "on_call");
@@ -423,4 +424,32 @@ test("on-call switch: off → idle after each turn (typing works), still deliver
   const again = core.stopWait("s-impl", 5000, never);
   assert.equal(core.agent(T, "impl")!.status, "on_call");
   core.wake(T, "human", "impl", "go"); await again;
+});
+
+test("messages that need a reply wake the recipient; FYIs, findings, decisions and agent broadcasts don't", async () => {
+  const { core, T } = setup();
+  core.register({ team: T, name: "rev", role: "reviewer", runtime: "codex", cwd: "/repo", session_id: "s-rev" });
+  // a question from a teammate wakes an on-call recipient, with no duplicate message
+  let p = core.stopWait("s-plan", 5000, never);
+  const q = core.send(T, "rev", "planner", "is 8192 right for the sweep?", "question");
+  assert.equal(q.wake.method, "on_call");
+  assert.match((await p)!, /woken by rev[\s\S]*8192/);
+  assert.equal(core.unread(T, "planner").length, 1, "one message, not message + wake");
+  // plain FYI, findings, decisions: no wake
+  p = core.stopWait("s-plan", 300, never);
+  assert.equal(core.send(T, "rev", "planner", "fyi: lint is clean").wake, undefined);
+  core.send(T, "rev", "*", "found a loader leak", "finding");
+  core.decide(T, "human", "Use seeds 1-3", "");
+  assert.equal(await p, null, "still on call until the window ends");
+  // the user's broadcast wakes everyone who's on call; an agent's broadcast doesn't
+  const pi = core.stopWait("s-impl", 5000, never), pr = core.stopWait("s-rev", 5000, never);
+  assert.equal(core.send(T, "planner", "*", "everyone: standup notes posted").wake, undefined);
+  const b = core.send(T, "human", "*", "please check your inboxes!");
+  assert.equal(b.wake.method, "broadcast");
+  assert.match((await pi)!, /check your inboxes/);
+  assert.match((await pr)!, /check your inboxes/);
+  // the lead acting for the user follows the agents' rule (plain msg doesn't wake), not the user's
+  core.via = "lead";
+  assert.equal(core.send(T, "human", "impl", "note for later").wake, undefined);
+  core.via = null;
 });

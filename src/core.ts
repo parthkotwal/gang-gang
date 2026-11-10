@@ -8,14 +8,14 @@ import { now, slug } from "./db.ts";
 import { projectFor } from "./paths.ts";
 import { sessionMeta } from "./meta.ts";
 
-export const WAKE_LIMIT_PER_HOUR = Number(process.env.GANG_WAKE_LIMIT ?? 4);
+export const WAKE_LIMIT_PER_HOUR = Number(process.env.GANG_WAKE_LIMIT ?? 12);
 
 /** Per-team guardrails. Everything an agent can do on its own is bounded by these. */
 export const DEFAULT_SETTINGS = {
   paused: false,                       // no agent-initiated wakes, nobody goes on call
   quiet_hours: null as null | { start: string; end: string }, // local "HH:MM"; same effect as paused while inside
   wake_limit_per_agent: WAKE_LIMIT_PER_HOUR, // wakes an agent can receive from teammates per hour
-  wake_limit_per_sender: 8,            // wakes one agent can send per hour
+  wake_limit_per_sender: 20,           // wakes one agent can send per hour (questions/handoffs count)
   ping_pong_limit: 3,                  // A→B and B→A wakes each, within 30 min, before that pair is held
   autonomy_budget: 10,                 // turns an agent can be woken into before it needs you again
   message_limit: 40,                   // messages one agent can send per 10 min
@@ -25,6 +25,8 @@ export const DEFAULT_SETTINGS = {
 };
 export type Settings = typeof DEFAULT_SETTINGS;
 export const HUMAN = "human";
+/** Message kinds that ask the recipient to do something, so they wake it. */
+export const WAKING_KINDS = new Set(["question", "answer", "handoff", "task"]);
 export const HUB = "gang";
 const TASK_STATUSES = ["open", "in_progress", "review", "done", "cancelled"];
 
@@ -91,8 +93,10 @@ export class Core {
   }
   settings(team: string): Settings {
     const t = this.team(team);
-    let saved = {};
+    let saved: any = {};
     try { saved = JSON.parse(t?.settings || "{}"); } catch {}
+    // saved copies of the old defaults (4/8, from before messages could wake) follow the new defaults
+    if (saved.wake_limit_per_agent === 4 && saved.wake_limit_per_sender === 8) { delete saved.wake_limit_per_agent; delete saved.wake_limit_per_sender; }
     return { ...DEFAULT_SETTINGS, ...saved };
   }
   updateSettings(team: string, patch: Partial<Settings>, by = HUMAN): Settings {
@@ -233,7 +237,13 @@ export class Core {
   }
 
   // ---------- messages ----------
-  send(team: string, from: string, to: string, body: string, kind = "msg", thread_id: number | null = null): Message {
+  /**
+   * Send a message. Messages that need the recipient to act wake it (if it's on call, or when its turn ends):
+   * questions, answers, handoffs and task assignments, plus anything from the user. Plain FYI messages, findings and
+   * decisions don't. opts.wake forces it on/off. Broadcasts only wake when the user sends them.
+   */
+  send(team: string, from: string, to: string, body: string, kind = "msg", thread_id: number | null = null,
+    opts: { wake?: boolean } = {}): Message & { wake?: any } {
     if (to !== "*" && to !== HUMAN && !this.agent(team, to)) {
       const names = this.agents(team).map((a) => a.name).join(", ") || "(none)";
       throw new Error(`no agent "${to}" in this team. Known: ${names}, human, *`);
@@ -255,7 +265,17 @@ export class Core {
     }
     const actKind = kind === "finding" ? "finding" : kind === "decision" || kind === "task" ? null : "message";
     if (actKind) this.activity(team, actKind, from, to, body, id);
-    return this.db.prepare("SELECT * FROM messages WHERE id=?").get(id) as unknown as Message;
+    const m = this.db.prepare("SELECT * FROM messages WHERE id=?").get(id) as unknown as Message & { wake?: any };
+    const wants = opts.wake ?? ((from === HUMAN && !this.via) || WAKING_KINDS.has(kind));
+    if (wants && kind !== "wake" && to !== HUMAN) {
+      if (to === "*") {
+        if (from === HUMAN) {
+          const results = this.agents(team).map((a) => ({ agent: a.name, ...this.wake(team, from, a.name, body, { message: m }) }));
+          m.wake = { method: "broadcast", note: results.map((r) => `${r.agent}: ${r.method}`).join(", "), results };
+        }
+      } else m.wake = this.wake(team, from, to, body, { message: m });
+    }
+    return m;
   }
 
   unread(team: string, name: string, onlyUnnotified = false): Message[] {
@@ -295,13 +315,17 @@ export class Core {
   }
 
   // ---------- wakes ----------
-  wake(team: string, from: string, to: string, reason: string, opts: { exempt?: boolean } = {}) {
+  /**
+   * Wake `to`. Normally sends `reason` as a wake message. With opts.message, the wake rides on a message that
+   * was already sent (a question, handoff, or a message from the user), so nothing is sent twice.
+   */
+  wake(team: string, from: string, to: string, reason: string, opts: { exempt?: boolean; message?: Message } = {}) {
     const target = this.agent(team, to);
     if (!target) throw new Error(`no agent "${to}" in this team`);
     const exempt = opts.exempt || from === HUMAN || from === HUB;
     const st = this.settings(team);
     const held = (method: string, why: string, userNote?: string) => {
-      this.send(team, from, to, reason, "msg");
+      if (!opts.message) this.send(team, from, to, reason, "msg", null, { wake: false });
       this.activity(team, "wake_limited", from, to, why);
       if (userNote) this.trip(team, method, userNote);
       return { delivered: false, method, note: `Not woken: ${why}. Your note was delivered as a normal message instead.` };
@@ -329,7 +353,7 @@ export class Core {
         return held("ping_pong", `${from} and ${to} keep waking each other`,
           `${from} and ${to} have woken each other ${ab}+${ba} times in 30 min; wakes between them are held for now. Check whether they're stuck in a loop.`);
     }
-    const msg = this.send(team, from, to, reason, "wake");
+    const msg = opts.message ?? this.send(team, from, to, reason, "wake", null, { wake: false });
     const r = this.db.prepare(`INSERT INTO wakes (team, from_agent, to_agent, reason, created, exempt, via) VALUES (?,?,?,?,?,?,?)`)
       .run(team, from, to, reason, now(), exempt ? 1 : 0, from === HUMAN ? this.via : null);
     const wakeId = Number(r.lastInsertRowid);
@@ -340,17 +364,25 @@ export class Core {
       this.deliverWake(target, waiter);
     } else if (target.status === "working" || target.status === "waiting_permission") {
       method = "pending";
+    } else if (opts.message) {
+      // a message's automatic wake for an agent that isn't listening: it just waits in the inbox (no alert)
+      method = "waiting";
+      this.db.prepare("UPDATE wakes SET method='waiting', delivered_at=? WHERE id=?").run(now(), wakeId);
     } else {
       method = "notified";
       // no point notifying the user about a wake they sent themselves (from the dashboard or CLI)
       if (from !== HUMAN || this.via) this.notify(`gang: ${from} needs ${to}`, `${oneLine(reason, 140)} — open ${to}'s thread to wake it.`);
       this.db.prepare("UPDATE wakes SET method='notified' WHERE id=?").run(wakeId);
     }
-    // the message activity row already exists; tag it as a wake
-    this.db.prepare("UPDATE activity SET kind='wake', text=? WHERE ref=? AND kind='message'").run(`${method}::${reason}`, msg.id);
+    if (!opts.message) { // the wake message's activity row already exists; tag it as a wake
+      this.db.prepare("UPDATE activity SET kind='wake', text=? WHERE ref=? AND kind='message'").run(`${method}::${reason}`, msg.id);
+    } else if (method === "on_call") {
+      this.activity(team, "wake", from, to, `on_call::(woken by this ${msg.kind === "msg" ? "message" : msg.kind})`);
+    }
     const note = {
       on_call: `${to} was on call and has been woken.`,
       pending: `${to} is busy; it sees a notice at its next tool call and will be woken when its turn ends.`,
+      waiting: `${to} isn't on call right now; the message waits in its inbox.`,
       notified: from === HUMAN && !this.via
         ? `${to} is asleep (not listening for wakes), so it can't be resumed from here. Your message is in its inbox: open its thread in ${target.app ?? "its app"} and send anything to resume it.`
         : `${to} is asleep; the user was notified to wake it. Your message is in its inbox.`,
@@ -488,7 +520,7 @@ export class Core {
     const r = this.db.prepare("INSERT INTO decisions (team, title, body, decided_by, supersedes, created) VALUES (?,?,?,?,?,?)")
       .run(team, title.trim(), body ?? "", by, supersedes, now());
     const id = Number(r.lastInsertRowid);
-    this.send(team, by, "*", `Decision #${id}: ${title}${body ? `\n${body}` : ""}${supersedes ? `\n(supersedes #${supersedes})` : ""}`, "decision");
+    this.send(team, by, "*", `Decision #${id}: ${title}${body ? `\n${body}` : ""}${supersedes ? `\n(supersedes #${supersedes})` : ""}`, "decision", null, { wake: false });
     this.activity(team, "decision", by, null, `${title}${body ? ` — ${body}` : ""}`, id);
     return this.db.prepare("SELECT * FROM decisions WHERE id=?").get(id) as unknown as Decision;
   }
@@ -496,7 +528,7 @@ export class Core {
     const d = this.db.prepare("SELECT * FROM decisions WHERE id=? AND team=?").get(id, team) as Decision | undefined;
     if (!d) throw new Error(`no decision #${id}`);
     this.db.prepare("UPDATE decisions SET status='retracted' WHERE id=?").run(id);
-    this.send(team, by, "*", `Decision #${id} "${d.title}" was retracted by ${by}.`, "decision");
+    this.send(team, by, "*", `Decision #${id} "${d.title}" was retracted by ${by}.`, "decision", null, { wake: false });
     this.activity(team, "decision", by, null, `retracted decision #${id}: ${d.title}`, id);
   }
 

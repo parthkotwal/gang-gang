@@ -33,7 +33,8 @@ Everything goes through one MCP tool, `lead`, with an `action` argument.
     agent's factual question the user already answered in this chat).
   - **Confirm first** for anything big or irreversible: killing jobs, retracting decisions, pausing a team, reassigning
     or adding substantial work, changing guardrails.
-- Prefer `send` over `wake`. Wake only when an idle agent must act now. Wakes you send count toward each agent's
+- `send` with kind `question`, `handoff` or `answer` (and `reply`) wakes the agent; a plain `send` (kind `msg`) doesn't
+  unless you pass `wake: true`. Use `wake` only to nudge without a new message. Wakes you cause count toward each agent's
   autonomy budget; only the user talking to that agent directly resets it.
 - You can't approve permission prompts. Tell the user where to approve them.
 - **Never start agents.** For a new agent, use `join_prompt` and give the user the prompt to paste into a new or
