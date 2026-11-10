@@ -25,6 +25,7 @@ Read (cheap first, drill down only as needed):
   tasks {team?, filter?} · decisions {team?} · claims {team?} · jobs {team?} · job_logs {id, lines?}
 Act as the user (labeled "via lead" everywhere; agents treat it as the user for coordination):
   send {team?, to, body, kind?, reply_to?, wake?}   reply {id, body, wake?}   wake {team?, to, reason}
+  After handing an agent work, end your turn: you're woken with what it produced when its turn ends ("Follow-up").
   task_add {team?, title, body?, owner?, depends_on?}   task_update {team?, id, status?, owner?, note?}
   decide {team?, title, body?, supersedes?}   retract {team?, id}   release_claim {team?, id}
   job_start {team?, cmd, cwd?, name?, owner?}   job_kill {id}
@@ -109,6 +110,9 @@ export function leadAction(core: Core, jobs: Jobs, deps: { inspectAgent: Functio
         db.prepare("UPDATE leads SET seen_activity=?, seen_message=?, noticed_message=?, noticed_activity=? WHERE id=?").run(maxA, maxM, maxM, maxA, lead.id);
         core.leadNoticedAt.set(lead.id, now());
       }
+      const results = core.followupText(lead.id, !a.peek);
+      const waiting = core.openFollowups(lead.id).map((f: any) => `${f.agent}: ${clip(f.ask, 100)}${f.engaged ? " (working on it)" : ""}`);
+      if (results || waiting.length) out.follow_ups = { ...(results ? { results } : {}), ...(waiting.length ? { waiting_on: waiting } : {}) };
       if (!out.teams.length) out.hint = "No teams with agents yet. Use team_create, then join_prompt to give the user prompts to paste into sessions.";
       return out;
     }
@@ -209,5 +213,7 @@ export function leadJoinPrompt(name = "lead") {
     `3. Keep your context lean: brief first, drill into one agent/thread only when needed, and summarize for me in plain words instead of pasting tool output.\n` +
     `4. When you message, wake, or assign work, you're acting as me and agents will treat it that way, so do it when I ask or when it's clearly routine coordination, ` +
     `and check with me before anything big or irreversible. Never start or spawn agents; give me join prompts to paste instead.\n` +
+    `5. After you hand an agent work, end your turn. gang wakes you with what it produced when it's done; then decide the next step ` +
+    `(do routine coordination yourself) and tell me briefly what came back and what you did.\n` +
     `A [gang] line in your context when I message you is just a heads-up about new activity; mention it only if relevant.`;
 }

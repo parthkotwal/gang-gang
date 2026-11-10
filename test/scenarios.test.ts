@@ -245,3 +245,96 @@ test("a message that hits the wake limit isn't silently dropped: you're told, an
   await drain("cx-rev");
   await post("/api/teams/settings", { settings: { wake_limit_per_agent: 12 } });
 });
+
+// ---------- the lead following through on what it delegated ----------
+let LEAD = "";
+async function leadDo(args: object) { return as("cx-lead", "lead", args); }
+async function setupLead() {
+  if (LEAD) return;
+  const reg = await leadDo({ action: "register", name: "lead" });
+  LEAD = reg.lead_id;
+  await post("/api/lead/approve", { id: LEAD });
+  await leadDo({ action: "brief" });
+}
+const leadStop = (within: number, waitMs = 60_000) => stop("cx-lead", within, waitMs);
+
+test("lead (15:36, #64–67): it delegates, impl-1 reports back to someone else, and the lead is woken with the result", async () => {
+  await setupLead();
+  await prompt("cx-lead", "ask impl-1 to finish the read-only portal check now that I've logged in");
+  const imp = await stop("cx-impl", 0); await onCall("impl-1");
+  await leadDo({ action: "send", team: "Evals", to: "impl-1", kind: "question", body: "The user saved the portal login; please finish the read-only portal check." });
+  await imp.pending;
+  // the lead ends its turn while impl-1 works: it waits for the result instead of going idle
+  const l = await leadStop(400);
+  assert.equal(l.result, null, "lead stays on call while its delegation is open (even with wake-on-needs off)");
+  // impl-1 works, replies to planner-1 (not the lead) and posts a finding, then ends its turn
+  await toolUse("cx-impl"); await drain("cx-impl");
+  await as("cx-impl", "post_finding", { text: "Authenticated portal check: evals@main resolves dcdf0cce; marketplace suite not exported" });
+  await as("cx-impl", "send", { to: "planner-1", kind: "answer", body: "Portal check complete, see finding" });
+  const back = await stop("cx-impl", 0); await onCall("impl-1");
+  const r = await l.pending;
+  const text = reason(r)!;
+  assert.match(text, /impl-1/);
+  assert.match(text, /marketplace suite not exported/, "the lead gets what impl-1 produced");
+  assert.match(text, /next step/i, "and is asked to decide what's next");
+  await post("/api/wake", { to: "impl-1", reason: "cleanup" }); await back.pending; await drain("cx-impl"); await drain("cx-plan");
+});
+
+test("lead: if the delegate already finished before the lead's turn ended, the lead continues immediately", async () => {
+  await setupLead();
+  await prompt("cx-lead", "ask explorer-1 to list the suites");
+  await leadDo({ action: "send", team: "Evals", to: "explorer-1", kind: "question", body: "List the suites portal exposes for evals@main." });
+  await prompt("cx-exp", "(woken)"); await toolUse("cx-exp"); await drain("cx-exp");
+  await as("cx-exp", "send", { to: "human", body: "Suites: core, social, marketplace(missing)" });
+  const e = await stop("cx-exp", 0); await onCall("explorer-1");
+  const l = await leadStop(3000);
+  assert.ok(l.result, "lead's Stop hook returned right away");
+  assert.match(reason(l.result)!, /marketplace\(missing\)/);
+  await post("/api/wake", { to: "explorer-1", reason: "cleanup" }); await e.pending; await drain("cx-exp");
+});
+
+test("lead: a delegate's turn that ends before it even saw the request doesn't count as done", async () => {
+  await setupLead();
+  await prompt("cx-plan", "planning"); await toolUse("cx-plan");          // planner busy with something else
+  await leadDo({ action: "send", team: "Evals", to: "planner-1", body: "Re-plan task #5 around the portal gate." });
+  await prompt("cx-lead", "ok");
+  const l = await leadStop(0);
+  const first = await stop("cx-plan", 3000);                              // turn end delivers the request…
+  assert.match(reason(first.result)!, /Re-plan task #5/);
+  await sleep(300);
+  assert.equal(await Promise.race([l.pending.then(() => "woke"), sleep(10).then(() => "waiting")]), "waiting", "…which isn't a result yet");
+  await toolUse("cx-plan"); await drain("cx-plan");
+  await as("cx-plan", "task_update", { id: 1, note: "re-planned around the portal gate" }).catch(() => {});
+  await as("cx-plan", "send", { to: "human", body: "Re-planned: #5 now waits on portal export" });
+  await sleep(200);
+  assert.equal(await Promise.race([l.pending.then(() => "woke"), sleep(10).then(() => "waiting")]), "waiting",
+    "a message to the user mid-turn doesn't wake the lead early; it hears once, when the delegate is done");
+  const done = await stop("cx-plan", 0); await onCall("planner-1");
+  const got = reason(await l.pending)!;
+  assert.match(got, /Follow-up[\s\S]*to the user: Re-planned: #5 now waits on portal export/);
+  await post("/api/wake", { to: "planner-1", reason: "cleanup" }); await done.pending; await drain("cx-plan");
+});
+
+test("lead: with nothing delegated (and wake-on-needs off) its turn just ends, so you can keep typing to it", async () => {
+  await setupLead();
+  await leadDo({ action: "brief" }); // nothing left over from earlier tests
+  await prompt("cx-lead", "what's up?");
+  const l = await leadStop(3000);
+  assert.ok(l.result && !l.result.out, "not parked on call");
+});
+
+test("lead: if its wait ran out, the result is waiting for it the next time you talk to it", async () => {
+  await setupLead();
+  await prompt("cx-lead", "ask reviewer-1 for a risk check");
+  await leadDo({ action: "send", team: "Evals", to: "reviewer-1", kind: "question", body: "Risk check on porting marketplace to evals?" });
+  const l = await leadStop(4000, 900);                                    // the lead's on-call window ends first
+  assert.ok(l.result && !l.result.out);
+  await prompt("cx-rev", "(woken)"); await toolUse("cx-rev"); await drain("cx-rev");
+  await as("cx-rev", "post_finding", { text: "Risk: evals lacks the workload adapter; port needs contract changes" });
+  const rv = await stop("cx-rev", 0); await onCall("reviewer-1");
+  const n = await prompt("cx-lead", "anything new?");
+  assert.match(n.out, /reviewer-1[\s\S]*(finished|done|reported)/i, "the notice says the delegated work came back");
+  const b = await leadDo({ action: "brief" });
+  assert.match(JSON.stringify(b), /workload adapter; port needs contract changes/);
+  await post("/api/wake", { to: "reviewer-1", reason: "cleanup" }); await rv.pending; await drain("cx-rev");
+});

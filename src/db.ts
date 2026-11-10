@@ -121,6 +121,11 @@ export function openDb(path: string): DatabaseSync {
     seen_activity INTEGER NOT NULL DEFAULT 0, seen_message INTEGER NOT NULL DEFAULT 0, noticed_message INTEGER NOT NULL DEFAULT 0,
     created INTEGER NOT NULL, approved INTEGER, last_seen INTEGER NOT NULL);`);
   ensureColumn(db, "leads", "noticed_activity", "INTEGER NOT NULL DEFAULT 0");
+  // what the lead handed to an agent and is waiting to hear back on
+  db.exec(`CREATE TABLE IF NOT EXISTS followups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, lead_id TEXT NOT NULL, team TEXT NOT NULL, agent TEXT NOT NULL, ask TEXT NOT NULL,
+    msg_id INTEGER NOT NULL, created INTEGER NOT NULL, engaged INTEGER NOT NULL DEFAULT 0, ready_at INTEGER, result TEXT,
+    delivered_at INTEGER);`);
   return db;
 }
 

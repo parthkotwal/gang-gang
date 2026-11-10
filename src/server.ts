@@ -113,6 +113,7 @@ export function createHub(opts: { dbPath?: string; notify?: (t: string, b: strin
     const me = resolveCaller(ctx);
     if (!me) throw new Error("You are not registered with the gang hub in this session. Call `register` (with team, name, role) first.");
     core.setStatus(me, me.status === "on_call" || me.status === "asleep" ? "working" : me.status);
+    core.engage(me);
     const T = me.team;
     switch (tool) {
       case "team": return { you: me.name, team: core.team(T)?.name, on_hold: core.holdReason(T), agents: teamView(T),

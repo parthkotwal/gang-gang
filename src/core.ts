@@ -268,11 +268,14 @@ export class Core {
     const id = Number(r.lastInsertRowid);
     if (to === HUMAN) {
       this.notify(`gang: ${from} → you`, body.slice(0, 180));
-      this.pokeLead(`${from} sent the user a ${kind === "msg" ? "message" : kind} in team ${team}: "${oneLine(body, 140)}"`);
+      // an agent still working on something the lead handed it reports back once, when its turn ends (with all of it)
+      const busyOnLead = this.db.prepare("SELECT 1 FROM followups WHERE team=? AND agent=? AND ready_at IS NULL AND engaged=1").get(team, from);
+      if (!busyOnLead) this.pokeLead(`${from} sent the user a ${kind === "msg" ? "message" : kind} in team ${team}: "${oneLine(body, 140)}"`);
     }
     const actKind = kind === "finding" ? "finding" : kind === "decision" || kind === "task" ? null : "message";
     if (actKind) this.activity(team, actKind, from, to, body, id);
     const m = this.db.prepare("SELECT * FROM messages WHERE id=?").get(id) as unknown as Message & { wake?: any };
+    if (from === HUMAN && this.via && to !== "*" && to !== HUMAN && !["fyi", "decision", "finding"].includes(kind)) this.addFollowup(team, to, body, id);
     // Direct messages wake their recipient (unless fyi/finding/decision). Broadcasts wake everyone only when they come
     // from the user or ask for something (question/answer/handoff).
     const wants = opts.wake ?? (to === "*"
@@ -440,6 +443,8 @@ export class Core {
     const a = this.agentBySession(sid);
     if (!a) return Promise.resolve(null);
     this.clearApproval(a);
+    // a turn that ends without a wake to hand it closes whatever the lead asked it to do
+    if (!(this.pendingWakes(a).length && this.unread(a.team, a.name).length)) this.resolveFollowups(a);
     if (this.holdReason(a.team) && !this.pendingWakes(a).some((w) => w.from_agent === HUMAN)) { this.setStatus(a, "asleep"); return Promise.resolve(null); }
     // on-call switched off for this agent: end the turn normally (a wake already waiting is still delivered)
     if (!a.wakeable && !this.pendingWakes(a).length) { this.setStatus(a, "idle"); return Promise.resolve(null); }
@@ -684,6 +689,7 @@ export class Core {
         `${new Date(c.expires).toLocaleTimeString()}. Coordinate first: \`send\` ${c.agent} a message (or ask the user) and edit after they release it.` };
     }
     if (event === "PostToolUse" || event === "UserPromptSubmit" || event === "SessionStart" || event === "Stop") this.clearApproval(a);
+    if (event === "PostToolUse") this.engage(a);
     if (event === "UserPromptSubmit" && !String(p.prompt ?? "").includes("[gang]")) {
       this.db.prepare("UPDATE agents SET auto_turns=0 WHERE team=? AND name=?").run(a.team, a.name); // the user is back in the loop
       this.onCallSince.delete(sid); // a fresh on-call window starts after this turn
@@ -770,11 +776,13 @@ export class Core {
     // the lead's own actions (labeled via) aren't news to it
     const otherNew = (this.db.prepare("SELECT COUNT(*) n FROM activity WHERE id > ? AND via IS NULL").get(Math.max(l.seen_activity, l.noticed_activity)) as any).n;
     const newApprovals = approvals.filter((x) => x.at > l.last_noticed);
-    if (!fresh.length && !newApprovals.length && otherNew <= 0) return null;
+    const back = this.db.prepare("SELECT agent FROM followups WHERE lead_id=? AND ready_at IS NOT NULL AND delivered_at IS NULL").all(l.id) as any[];
+    if (!fresh.length && !newApprovals.length && otherNew <= 0 && !back.length) return null;
     const maxM = (this.db.prepare("SELECT COALESCE(MAX(id),0) m FROM messages").get() as any).m;
     this.db.prepare("UPDATE leads SET noticed_message=?, noticed_activity=? WHERE id=?").run(maxM, maxA, l.id);
     this.leadNoticedAt.set(l.id, now());
     const parts = [];
+    if (back.length) parts.push(`${[...new Set(back.map((b) => b.agent))].join(", ")} finished what you asked (see "follow_ups" in brief)`);
     if (fresh.length) parts.push(`${fresh.length} new for the user (${[...new Set(fresh.map((m) => `${m.from_agent}${m.kind !== "msg" ? ` ${m.kind}` : ""}`))].slice(0, 4).join(", ")})`);
     if (approvals.length) parts.push(`${approvals.length} approval(s) waiting (${approvals.map((a) => a.agent).join(", ")})`);
     if (otherNew > 0) parts.push(`${otherNew} team event(s) since your last brief`);
@@ -783,15 +791,69 @@ export class Core {
   /** Wake the lead (only if the user turned that on) when something needs the user. */
   pokeLead(text: string) {
     const l = this.activeLead();
-    if (!l?.wake_on_needs || !l.session_id) return;
+    if (!l?.session_id || !(l.wake_on_needs || this.openFollowups(l.id).length)) return;
     const w = this.leadWaiters.get(l.session_id);
     if (!w) return;
     this.leadWaiters.delete(l.session_id);
     w(`[gang] Something needs the user: ${text}\nCall the gang \`lead\` tool with action "brief", then tell the user briefly in this chat.`);
   }
+  // ---------- lead follow-ups: what it handed out, and what came back ----------
+  addFollowup(team: string, agent: string, ask: string, msgId: number) {
+    const l = this.activeLead();
+    if (!l) return;
+    const open = this.db.prepare("SELECT * FROM followups WHERE lead_id=? AND team=? AND agent=? AND ready_at IS NULL").get(l.id, team, agent) as any;
+    if (open) this.db.prepare("UPDATE followups SET ask=? WHERE id=?").run(`${open.ask} / ${ask}`.slice(-600), open.id);
+    else this.db.prepare("INSERT INTO followups (lead_id, team, agent, ask, msg_id, created) VALUES (?,?,?,?,?,?)").run(l.id, team, agent, ask, msgId, now());
+  }
+  /** Delegations still out (not reported back), at most 12 h old. */
+  openFollowups(leadId: string) {
+    return this.db.prepare("SELECT * FROM followups WHERE lead_id=? AND ready_at IS NULL AND created > ?").all(leadId, now() - 12 * 3600_000) as any[];
+  }
+  /** The agent did something after the lead's request (a tool call or a gang call). */
+  engage(a: Agent) {
+    this.db.prepare("UPDATE followups SET engaged=1 WHERE team=? AND agent=? AND ready_at IS NULL AND engaged=0").run(a.team, a.name);
+  }
+  private resolveFollowups(a: Agent) {
+    const fs = this.db.prepare("SELECT * FROM followups WHERE team=? AND agent=? AND ready_at IS NULL AND engaged=1").all(a.team, a.name) as any[];
+    if (!fs.length) return;
+    for (const f of fs) {
+      const msgs = this.db.prepare("SELECT * FROM messages WHERE team=? AND from_agent=? AND id > ? ORDER BY id").all(a.team, a.name, f.msg_id) as unknown as Message[];
+      const tasks = this.db.prepare("SELECT text FROM activity WHERE team=? AND actor=? AND kind='task' AND ts >= ? ORDER BY id").all(a.team, a.name, f.created) as any[];
+      const lines = [
+        ...msgs.map((m) => `- ${m.kind === "finding" ? "finding" : m.to_agent === HUMAN ? "to the user" : m.to_agent === "*" ? `to everyone (${m.kind})` : `to ${m.to_agent}${m.kind !== "msg" ? ` (${m.kind})` : ""}`}: ${oneLine(m.body, 400)}`),
+        ...tasks.map((t) => `- task: ${oneLine(t.text, 200)}`),
+      ].slice(-8);
+      const result = lines.length ? lines.join("\n") : `- (it sent nothing; use the lead tool's inspect action on ${a.name} to see what it did)`;
+      this.db.prepare("UPDATE followups SET ready_at=?, result=? WHERE id=?").run(now(), result, f.id);
+      this.activity(a.team, "followup", a.name, HUMAN, `reported back on what the lead asked: ${oneLine(f.ask, 100)}`);
+    }
+    const l = this.activeLead();
+    if (!l?.session_id) return;
+    const w = this.leadWaiters.get(l.session_id);
+    if (!w) return;
+    const text = this.followupText(l.id);
+    if (text) { this.leadWaiters.delete(l.session_id); w(text); }
+  }
+  /** Results the lead hasn't seen yet, as continuation text (and marks them delivered). */
+  followupText(leadId: string, mark = true): string | null {
+    const fs = this.db.prepare("SELECT * FROM followups WHERE lead_id=? AND ready_at IS NOT NULL AND delivered_at IS NULL ORDER BY id").all(leadId) as any[];
+    if (!fs.length) return null;
+    if (mark) this.db.prepare(`UPDATE followups SET delivered_at=? WHERE id IN (${fs.map(() => "?").join(",")})`).run(now(), ...fs.map((f) => f.id));
+    const still = this.openFollowups(leadId).map((f) => f.agent);
+    const parts = fs.map((f) => `${f.agent} (team ${this.team(f.team)?.name ?? f.team}) finished its turn on what you asked: "${oneLine(f.ask, 160)}". It produced:\n${f.result}`);
+    return `[gang] Follow-up on work you delegated (via the gang hub):\n${parts.join("\n\n")}\n` +
+      (still.length ? `Still waiting on: ${[...new Set(still)].join(", ")}.\n` : "") +
+      `Decide the next step toward what the user wants from this chat. Do routine coordination yourself (a next instruction, ` +
+      `a task, answering a teammate's question the user already settled), then tell the user in a few lines what came back and ` +
+      `what you did. Ask the user first for anything big, destructive or out of scope. If nothing needs doing, just summarize.`;
+  }
   leadStopWait(sid: string, timeoutMs: number, onCancel: (cb: () => void) => void): Promise<string | null> {
     const l = this.leadBySession(sid);
-    if (!l || l.status !== "approved" || !l.wake_on_needs) return Promise.resolve(null);
+    if (!l || l.status !== "approved") return Promise.resolve(null);
+    const ready = this.followupText(l.id);
+    if (ready) return Promise.resolve(ready);
+    // stays on call only if the user turned that on, or while it waits on work it handed out
+    if (!l.wake_on_needs && !this.openFollowups(l.id).length) return Promise.resolve(null);
     const prev = this.leadWaiters.get(sid);
     if (prev) { this.leadWaiters.delete(sid); prev(null); }
     return new Promise((resolve) => {

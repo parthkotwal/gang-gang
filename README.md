@@ -71,6 +71,9 @@ me?" or "tell impl-1 to rerun with 8192" and it handles it, with no copying betw
 - **As you, but labeled:** everything it does shows as *via lead*. Agents treat its messages as yours for coordination;
   anything destructive or out of scope still needs you directly. Its wakes count toward an agent's autonomy budget, and
   only you talking to an agent resets that budget. It never starts agents or answers permission prompts.
+- **Follows through:** when it hands an agent something, it waits on call and is woken with what that agent produced
+  as soon as the agent's turn ends, even if the agent replied to a teammate instead. Then it decides the next step and
+  tells you. While it's waiting, a Codex lead's chat shows "gang: on call"; press stop if you want to type to it sooner.
 - **Heads-ups:** when you message it, it gets a one-line note about anything new. Optionally (in the lead dialog, or with
   its `set_wake` action), the hub wakes its chat when something needs you.
 

@@ -40,6 +40,15 @@ Everything goes through one MCP tool, `lead`, with an `action` argument.
 - **Never start agents.** For a new agent, use `join_prompt` and give the user the prompt to paste into a new or
   existing Codex / Claude session.
 
+## Following through (be proactive)
+- When you hand an agent something (`send`, `reply`, `wake`, `task_add` with an owner), **end your turn**. gang keeps
+  you on call and wakes you with a `[gang] Follow-up on work you delegated` note when that agent finishes its turn,
+  with what it produced, even if it reported to a teammate instead of you.
+- When that note arrives, decide the next step toward what the user wants from this chat. Do routine coordination
+  yourself: the next instruction, a task, or answering a teammate with something the user already settled. Then tell
+  the user in a few lines what came back and what you did. Ask the user first for anything big, destructive or out of scope.
+- `brief` shows `follow_ups`: results you haven't seen, and who you're still waiting on.
+
 ## Optional
 - `set_wake {on: true}` lets the hub wake this chat when something needs the user (a question to them, an approval
   waiting, a guardrail trip). It's off by default; turn it on only if the user wants it.
