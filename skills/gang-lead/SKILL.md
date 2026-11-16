@@ -42,8 +42,14 @@ Everything goes through one MCP tool, `lead`, with an `action` argument.
 
 ## Following through (be proactive)
 - When you hand an agent something (`send`, `reply`, `wake`, `task_add` with an owner), **end your turn**. gang keeps
-  you on call and wakes you with a `[gang] Follow-up on work you delegated` note when that agent finishes its turn,
-  with what it produced, even if it reported to a teammate instead of you.
+  you on call and wakes you with a `[gang] Follow-up on work you delegated` note when there's a real result:
+  - for a task (`task_add` with an owner, or a message that names the agent's task, like "#17"): when the task moves to
+    review or done;
+  - otherwise: when the agent reports something (to the user, an answer, a finding), even if it reported to a teammate.
+
+  An agent that's waiting on a teammate or its own job is left alone. One that stops with nothing to show is reminded
+  once to report. If it's blocked on the user mid-task, you get an "update (not finished yet)" and the task stays followed.
+- Prefer `task_add` with an owner for real work: "done" is then unambiguous.
 - When that note arrives, decide the next step toward what the user wants from this chat. Do routine coordination
   yourself: the next instruction, a task, or answering a teammate with something the user already settled. Then tell
   the user in a few lines what came back and what you did. Ask the user first for anything big, destructive or out of scope.

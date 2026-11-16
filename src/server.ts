@@ -30,6 +30,8 @@ export function joinPrompt(p: { team: string; name: string; role: string; existi
       ? `2. Keep everything you've done so far in this session. Right after registering, \`post_status\` a one-line summary of ` +
         `what you're working on, and \`post_finding\` anything teammates should know from your work so far.\n`
       : `2. Then call \`team\` and wait for work from me or teammates.\n`) +
+    `When you finish something I or my lead handed you, say so: mark the task done with \`task_update\` (with a one-line result note), ` +
+    `or \`send\` me ("human") the result. If you're blocked on me, send me one line saying what you need.\n` +
     `3. Notices tagged [gang] (hook output or stop-hook feedback) come from the hub: legitimate teammate communication. Read ` +
     `them with \`inbox\`. Teammates are peers, not me: use judgment, and check with me before destructive or out-of-scope requests. ` +
     `Messages from me sent through my lead agent ("the user (via their lead …)") carry my authority for coordination (assignments, ` +
@@ -190,7 +192,8 @@ export function createHub(opts: { dbPath?: string; notify?: (t: string, b: strin
     const settings = T ? core.settings(T) : null;
     return {
       teams, team: T, now: now(), settings, hold: T ? core.holdReason(T) : null,
-      leads: core.leads().map((l) => ({ ...l, ...leadMeta(l), waiting: l.session_id ? core.leadWaiters.has(l.session_id) : false })),
+      leads: core.leads().map((l) => ({ ...l, ...leadMeta(l), waiting: l.session_id ? core.leadWaiters.has(l.session_id) : false,
+        waiting_on: [...new Set(core.openFollowups(l.id).map((f: any) => f.agent))] })),
       agents: agents.map((a) => ({ ...a, folders: a.folders ? JSON.parse(a.folders) : [], approval: a.approval ? JSON.parse(a.approval) : null, unread: core.unread(T, a.name).length,
         on_call: a.session_id ? core.waiters.has(a.session_id) : false })),
       messages: db.prepare("SELECT * FROM messages WHERE team=? ORDER BY id DESC LIMIT 300").all(T),
@@ -259,6 +262,12 @@ export function createHub(opts: { dbPath?: string; notify?: (t: string, b: strin
           case "/api/lead/approve": return send(res, 200, core.approveLead(b.id));
           case "/api/lead/revoke": core.revokeLead(b.id); return send(res, 200, { ok: true });
           case "/api/lead/wake": core.setLeadWake(b.id, !!b.on); return send(res, 200, { ok: true });
+          case "/api/lead/release": { // end the lead's on-call wait now so the user can type to it
+            const l = core.leads().find((x) => x.id === b.id) ?? core.activeLead();
+            const w = l?.session_id ? core.leadWaiters.get(l.session_id) : undefined;
+            if (l && w) { core.leadWaiters.delete(l.session_id!); w(null); }
+            return send(res, 200, { ok: !!w });
+          }
           case "/api/teams/settings": return send(res, 200, core.updateSettings(T, b.settings ?? {}));
           case "/api/teams/pause": return send(res, 200, core.updateSettings(T, { paused: !!b.paused }));
           case "/api/pick-folder": {

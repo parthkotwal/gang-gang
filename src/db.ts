@@ -126,6 +126,11 @@ export function openDb(path: string): DatabaseSync {
     id INTEGER PRIMARY KEY AUTOINCREMENT, lead_id TEXT NOT NULL, team TEXT NOT NULL, agent TEXT NOT NULL, ask TEXT NOT NULL,
     msg_id INTEGER NOT NULL, created INTEGER NOT NULL, engaged INTEGER NOT NULL DEFAULT 0, ready_at INTEGER, result TEXT,
     delivered_at INTEGER);`);
+  ensureColumn(db, "followups", "task_id", "INTEGER");          // the task it's about, if any: done when the task is
+  ensureColumn(db, "followups", "touched", "INTEGER NOT NULL DEFAULT 0"); // last ask or sign of work
+  ensureColumn(db, "followups", "nudged", "INTEGER NOT NULL DEFAULT 0");  // asked once to report back
+  ensureColumn(db, "followups", "reported_upto", "INTEGER NOT NULL DEFAULT 0"); // interim updates already passed on
+  db.exec("UPDATE followups SET touched=created WHERE touched=0");
   return db;
 }
 

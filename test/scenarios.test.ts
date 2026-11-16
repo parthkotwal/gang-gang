@@ -338,3 +338,169 @@ test("lead: if its wait ran out, the result is waiting for it the next time you 
   assert.match(JSON.stringify(b), /workload adapter; port needs contract changes/);
   await post("/api/wake", { to: "reviewer-1", reason: "cleanup" }); await rv.pending; await drain("cx-rev");
 });
+
+// ---------- Nov 16: the lead heard "finished" too early, then never heard the real finish ----------
+const leadWoke = (p: Promise<any>, ms = 300) => Promise.race([p.then(() => "woke"), sleep(ms).then(() => "waiting")]);
+async function freshLeadTurn(text: string) { await leadDo({ action: "brief" }); await prompt("cx-lead", text); }
+
+test("Nov 16 13:37–14:19: planner asks a teammate mid-task → lead keeps waiting; planner marks the task done → lead hears", async () => {
+  await setupLead();
+  await freshLeadTurn("have planner design the buyer-led protocol");
+  const t = await leadDo({ action: "task_add", team: "Evals", owner: "planner-1", title: "Design buyer-led protocol revision",
+    body: "Use researcher findings on job 107." });
+  const l = await leadStop(0);
+  // 13:41 — planner works, asks a teammate for input and ends its turn (it is NOT done)
+  await prompt("cx-plan", "(woken)"); await toolUse("cx-plan"); await drain("cx-plan");
+  await as("cx-plan", "send", { to: "explorer-1", kind: "question", body: "Please send me your job-107 chronology findings" });
+  const p1 = await stop("cx-plan", 0); await onCall("planner-1");
+  assert.equal(await leadWoke(l.pending), "waiting", "a turn that ends waiting on a teammate isn't 'finished'");
+  // explorer answers → planner is woken, finishes, marks the task done (14:14)
+  await prompt("cx-exp", "(woken)"); await toolUse("cx-exp"); await drain("cx-exp");
+  await as("cx-exp", "send", { to: "planner-1", kind: "answer", body: "Sellers initiated before buyer contact at 3 points" });
+  await p1.pending; await toolUse("cx-plan"); await drain("cx-plan");
+  assert.equal(await leadWoke(l.pending), "waiting", "nothing reaches the lead mid-turn");
+  await as("cx-plan", "task_update", { id: t.id, status: "done", note: "Buyer-led protocol: buyer posts need first; sellers respond only after" });
+  const ex = await stop("cx-exp", 0);
+  const p2 = await stop("cx-plan", 0);
+  const text = reason(await l.pending)!;
+  assert.match(text, new RegExp(`task #${t.id}[^\\n]*done`), "the lead is told the task is done");
+  assert.match(text, /buyer posts need first/);
+  await onCall("planner-1"); await onCall("explorer-1");
+  for (const [n, s, p] of [["planner-1", "cx-plan", p2.pending], ["explorer-1", "cx-exp", ex.pending]] as const) {
+    await post("/api/wake", { to: n, reason: "cleanup" }); await p; await drain(s);
+  }
+});
+
+test("reviewer-1 'Task #8 is queued': an ack isn't a result; after one reminder it can wait quietly, and the lead hears when it's done", async () => {
+  await setupLead();
+  await freshLeadTurn("queue a review");
+  const t = await leadDo({ action: "task_add", team: "Evals", owner: "reviewer-1", title: "Review evals marketplace port" });
+  const l = await leadStop(0);
+  await prompt("cx-rev", "(woken)"); await toolUse("cx-rev"); await drain("cx-rev");
+  await as("cx-rev", "send", { to: "planner-1", body: "Task is queued behind impl-1's port", kind: "fyi" });
+  // turn ends with no result and no one to wait on → gang asks it once to report
+  const n = await stop("cx-rev", 3000);
+  assert.match(reason(n.result)!, new RegExp(`task #${t.id}[\\s\\S]*(done|blocked|waiting)`), "reminded once");
+  assert.equal(await leadWoke(l.pending), "waiting");
+  // it's genuinely waiting, so it just ends its turn again → no second reminder, lead still waiting
+  const q = await stop("cx-rev", 400);
+  assert.equal(q.result, null, "no reminder loop: back on call");
+  await onCall("reviewer-1");
+  assert.equal(await leadWoke(l.pending), "waiting");
+  // later: the review happens and the task is marked done
+  await as("cx-plan", "send", { to: "reviewer-1", kind: "handoff", body: "Port ready for review" });
+  await q.pending; await toolUse("cx-rev"); await drain("cx-rev");
+  await as("cx-rev", "task_update", { id: t.id, status: "done", note: "No findings" });
+  const end = await stop("cx-rev", 0);
+  assert.match(reason(await l.pending)!, /No findings/);
+  await onCall("reviewer-1"); await post("/api/wake", { to: "reviewer-1", reason: "cleanup" }); await end.pending; await drain("cx-rev");
+});
+
+test("an agent that does the work but tells nobody is asked once to report, and the lead gets that report", async () => {
+  await setupLead();
+  await freshLeadTurn("ask impl-1 a thing");
+  await leadDo({ action: "send", team: "Evals", to: "impl-1", kind: "question", body: "Is the seller required-tool list correct after PR 524?" });
+  const l = await leadStop(0);
+  await prompt("cx-impl", "(woken)"); await toolUse("cx-impl"); await drain("cx-impl");
+  const n = await stop("cx-impl", 3000);                               // ends its turn having said nothing
+  assert.match(reason(n.result)!, /seller required-tool list[\s\S]*(send the user|report)/i, "asked to report back");
+  assert.equal(await leadWoke(l.pending), "waiting");
+  await toolUse("cx-impl");
+  await as("cx-impl", "send", { to: "human", kind: "answer", body: "Correct now: sellers no longer require marketplace__search_businesses" });
+  const s = await stop("cx-impl", 0);
+  assert.match(reason(await l.pending)!, /no longer require marketplace__search_businesses/);
+  await onCall("impl-1"); await post("/api/wake", { to: "impl-1", reason: "cleanup" }); await s.pending; await drain("cx-impl");
+});
+
+test("…and if it still says nothing after the reminder, the lead hears that instead of waiting forever", async () => {
+  await setupLead();
+  await freshLeadTurn("ask explorer-1 a thing");
+  await leadDo({ action: "send", team: "Evals", to: "explorer-1", kind: "question", body: "Which suites does portal list?" });
+  const l = await leadStop(0);
+  await prompt("cx-exp", "(woken)"); await toolUse("cx-exp"); await drain("cx-exp");
+  await stop("cx-exp", 3000);                                           // reminder
+  const s = await stop("cx-exp", 0);                                    // silent again
+  assert.match(reason(await l.pending)!, /explorer-1[\s\S]*(nothing|no report)/i);
+  await onCall("explorer-1"); await post("/api/wake", { to: "explorer-1", reason: "cleanup" }); await s.pending; await drain("cx-exp");
+});
+
+test("a delegate waiting on its own job isn't nagged; the lead hears after the job ends and it reports", async () => {
+  await setupLead();
+  await freshLeadTurn("run the smoke");
+  await leadDo({ action: "send", team: "Evals", to: "impl-1", body: "Run the local smoke and tell me the result." });
+  const l = await leadStop(0);
+  await prompt("cx-impl", "(woken)"); await toolUse("cx-impl"); await drain("cx-impl");
+  await as("cx-impl", "job_start", { cmd: "sleep 1; echo smoke ok", name: "smoke" });
+  const w = await stop("cx-impl", 400);
+  assert.equal(w.result, null, "no reminder while its job runs");
+  const woke = reason(await w.pending)!;                                // job end wakes impl-1
+  assert.match(woke, /smoke/);
+  await toolUse("cx-impl"); await drain("cx-impl");
+  await as("cx-impl", "send", { to: "human", body: "Smoke passed (smoke ok)." });
+  const s = await stop("cx-impl", 0);
+  assert.match(reason(await l.pending)!, /Smoke passed/);
+  await onCall("impl-1"); await post("/api/wake", { to: "impl-1", reason: "cleanup" }); await s.pending; await drain("cx-impl");
+});
+
+test("Nov 16 13:37 bug: re-asking an agent with a days-old open follow-up still keeps the lead waiting", async () => {
+  await setupLead();
+  await freshLeadTurn("old ask");
+  await leadDo({ action: "send", team: "Evals", to: "planner-1", body: "Confirm status of the protocol work" });
+  // that follow-up is now 3 days old
+  const { execSync } = await import("node:child_process");
+  execSync(`sqlite3 ${HOME}/gang.db "UPDATE followups SET created=created-259200000, touched=touched-259200000 WHERE agent='planner-1' AND ready_at IS NULL"`);
+  await prompt("cx-lead", "ask planner again");
+  await leadDo({ action: "send", team: "Evals", to: "planner-1", kind: "question", body: "Please design task #16's buyer-led revision" });
+  const l = await leadStop(400);
+  assert.equal(l.result, null, "lead waits on the re-ask");
+  await prompt("cx-plan", "(woken)"); await toolUse("cx-plan"); await drain("cx-plan");
+  await as("cx-plan", "send", { to: "human", body: "Buyer-led revision designed" });
+  const s = await stop("cx-plan", 0);
+  assert.match(reason(await l.pending)!, /Buyer-led revision designed/);
+  await onCall("planner-1"); await post("/api/wake", { to: "planner-1", reason: "cleanup" }); await s.pending; await drain("cx-plan");
+});
+
+test("the lead's on-call is renewed while it waits on delegated work, and you can release it to type", async () => {
+  await setupLead();
+  await freshLeadTurn("delegate something long");
+  await leadDo({ action: "send", team: "Evals", to: "reviewer-1", body: "Full review of PR 524, take your time" });
+  const r = await leadStop(4000, 1500);
+  assert.match(reason(r.result)!, /renewal[\s\S]*reviewer-1/, "renewed (not dropped) while waiting on reviewer-1");
+  const again = await leadStop(0, 1500);
+  await sleep(200);
+  assert.equal((await state()).leads.find((x: any) => x.id === LEAD).waiting, true);
+  const rel = await post("/api/lead/release", { id: LEAD });
+  assert.equal(rel.ok, true);
+  const out = await again.pending;
+  assert.ok(!out.out, "released: the lead's turn ends so you can type");
+  // nothing delegated → no renewal, the turn just ends
+  await prompt("cx-rev", "(woken)"); await toolUse("cx-rev"); await drain("cx-rev");
+  await as("cx-rev", "send", { to: "human", body: "Review done: no findings" });
+  const s = await stop("cx-rev", 0); await onCall("reviewer-1");
+  await leadDo({ action: "brief" });
+  const idle = await leadStop(4000, 1500);
+  assert.ok(idle.result && !idle.result.out, "nothing out → no renewal");
+  await post("/api/wake", { to: "reviewer-1", reason: "cleanup" }); await s.pending; await drain("cx-rev");
+});
+
+test("an agent blocked on you mid-task reaches the lead as an update, and the task stays followed until it's done", async () => {
+  await setupLead();
+  await freshLeadTurn("wire the deployment");
+  const t = await leadDo({ action: "task_add", team: "Evals", owner: "explorer-1", title: "Wire pinned deployment submodule" });
+  const l = await leadStop(0);
+  await prompt("cx-exp", "(woken)"); await toolUse("cx-exp"); await drain("cx-exp");
+  await as("cx-exp", "send", { to: "human", body: "Blocked: I need access to social-harness/deployment" });
+  const s1 = await stop("cx-exp", 0);
+  const up = reason(await l.pending)!;
+  assert.match(up, /update \(not finished yet\)[\s\S]*need access to social-harness\/deployment/);
+  await onCall("explorer-1");
+  // the lead sorts it out and waits again; the eventual "done" still reaches it
+  await prompt("cx-lead", "access granted");
+  const l2 = await leadStop(400);
+  assert.equal(l2.result, null, "still waiting on the task");
+  await post("/api/wake", { to: "explorer-1", reason: "access granted" }); await s1.pending; await toolUse("cx-exp"); await drain("cx-exp");
+  await as("cx-exp", "task_update", { id: t.id, status: "done", note: "Submodule initialized at 730e70" });
+  const s2 = await stop("cx-exp", 0);
+  assert.match(reason(await l2.pending)!, /Submodule initialized at 730e70/);
+  await onCall("explorer-1"); await post("/api/wake", { to: "explorer-1", reason: "cleanup" }); await s2.pending; await drain("cx-exp");
+});

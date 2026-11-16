@@ -361,7 +361,10 @@ function render(force) {
   const pendingLead = S.leads.filter((l) => l.status === "pending").at(-1);
   const lead = S.leads.find((l) => l.status === "approved");
   const nPending = S.leads.filter((l) => l.status === "pending").length;
-  $("leadbar").hidden = !pendingLead;
+  $("leadbar").hidden = !pendingLead && !lead?.waiting;
+  if (!pendingLead && lead?.waiting) setHtml($("leadbar"), `<span>Your lead <b>${esc(lead.name)}</b> is on call${lead.waiting_on?.length ? `, waiting to hear back from ${lead.waiting_on.map(esc).join(", ")}` : ""}. ` +
+    `${lead.runtime === "codex" ? "Anything you type in its Codex chat waits until then." : ""}</span>` +
+    `${lead.runtime === "codex" ? ` <button class="small" onclick="releaseLead('${lead.id}')">Let me type to the lead</button>` : ""}`);
   if (pendingLead) setHtml($("leadbar"), `<span><b>${esc(pendingLead.name)}</b> wants to be your lead${leadWhere(pendingLead)}. Once approved it can see every team and act as you (messages, wakes, tasks, decisions, pause).` +
     `${lead ? ` <b>Approving replaces your current lead, ${esc(lead.name)}${leadWhere(lead)}.</b>` : ""}${nPending > 1 ? ` <span class="faint">(${nPending - 1} more request${nPending > 2 ? "s" : ""} after this)</span>` : ""}</span>` +
     ` <button class="small primary" onclick="leadDo('approve','${pendingLead.id}')">${lead ? "Approve & replace" : "Approve"}</button> <button class="small ghost" onclick="leadDo('reject','${pendingLead.id}')">Reject</button>`);
@@ -628,6 +631,10 @@ async function wakeAgent(name) {
 async function setWakeable(name, on) {
   await api("/api/agent/wakeable", { name, on });
   toast(on ? `${name} will wait on call after each turn` : `${name} will go idle after each turn; type to it anytime`); await refresh(); render(true);
+}
+async function releaseLead(id) {
+  const r = await api("/api/lead/release", { id });
+  toast(r.ok ? "Your lead is off call for now: type to it (it still gets the results later)" : "Your lead wasn't on call"); await refresh(); render(true);
 }
 async function releaseAgent(name) {
   const r = await api("/api/agent/release", { name });
