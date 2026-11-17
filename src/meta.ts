@@ -93,3 +93,24 @@ export function sessionMeta(runtime: string, sessionId: string | null, transcrip
   if (runtime === "claude" && transcript) return claudeTranscriptMeta(transcript);
   return null;
 }
+
+/**
+ * Messages you send to a Codex chat while its turn is still open (e.g. parked on call in gang's Stop hook) are
+ * "steered" into that turn: no hook fires and nothing reaches the transcript until the model's next step. The only
+ * trace is Codex's own log DB, which records every submission. Read-only; returns thread ids that got input after `afterId`.
+ */
+export function codexTurnInputs(afterId: number | null): { lastId: number; threads: string[] } | null {
+  const path = process.env.GANG_CODEX_LOGS ?? join(CODEX_HOME, "logs_2.sqlite");
+  if (!existsSync(path)) return null;
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(path, { readOnly: true });
+    const max = Number((db.prepare("SELECT MAX(id) AS m FROM logs").get() as any)?.m ?? 0);
+    if (afterId === null || max < afterId) return { lastId: max, threads: [] }; // first look, or the log was reset
+    const rows = db.prepare(`SELECT thread_id, feedback_log_body AS b FROM logs WHERE id > ? AND id <= ?
+      AND target = 'codex_core::session::handlers' AND feedback_log_body LIKE '%operation="turn_input"%'`).all(afterId, max) as any[];
+    const threads = new Set<string>();
+    for (const r of rows) { const t = r.thread_id || String(r.b).match(/Submission thread_id=([0-9a-f-]+)/)?.[1]; if (t) threads.add(t); }
+    return { lastId: max, threads: [...threads] };
+  } catch { return null; } finally { try { db?.close(); } catch {} }
+}

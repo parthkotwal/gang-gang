@@ -917,6 +917,34 @@ export class Core {
       `a task, answering a teammate's question the user already settled), then tell the user in a few lines what came back and ` +
       `what you did. Ask the user first for anything big, destructive or out of scope. If nothing needs doing, just summarize.`;
   }
+  /**
+   * The user typed into a Codex chat whose turn is parked on call. Codex "steers" that text into the open turn, where
+   * it sits unseen until the model's next step, so the chat just shows "Thinking". Continue the turn so it's read.
+   */
+  userSteered(sid: string): boolean {
+    const text = "[gang] The user just sent you a message while you were on call. Gang has nothing for you; " +
+      "read the user's message and respond to it.";
+    const w = this.waiters.get(sid);
+    if (w) {
+      this.waiters.delete(sid);
+      this.onCallSince.delete(sid);
+      const a = this.agentBySession(sid);
+      if (a) { this.setStatus(a, "working"); this.db.prepare("UPDATE agents SET auto_turns=0 WHERE team=? AND name=?").run(a.team, a.name); }
+      w.resolve(text);
+      return true;
+    }
+    const lw = this.leadWaiters.get(sid);
+    if (lw) { this.leadWaiters.delete(sid); lw(text); return true; }
+    return false;
+  }
+  /** Session ids of Codex turns parked in the hub right now (agents on call, or the lead waiting). */
+  parkedCodexSessions(): string[] {
+    const out: string[] = [];
+    for (const sid of this.waiters.keys()) if (this.agentBySession(sid)?.runtime === "codex") out.push(sid);
+    for (const sid of this.leadWaiters.keys()) if (this.leadBySession(sid)?.runtime === "codex") out.push(sid);
+    return out;
+  }
+
   leadStopWait(sid: string, timeoutMs: number, onCancel: (cb: () => void) => void): Promise<string | null> {
     const l = this.leadBySession(sid);
     if (!l || l.status !== "approved") return Promise.resolve(null);

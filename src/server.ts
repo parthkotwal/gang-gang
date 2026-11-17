@@ -7,7 +7,7 @@ import { Core, DEFAULT_SETTINGS, HUB, HUMAN, oneLine } from "./core.ts";
 import { Jobs } from "./jobs.ts";
 import { openDb, now, type Agent } from "./db.ts";
 import { digest, readTranscript } from "./transcripts.ts";
-import { codexProjects } from "./meta.ts";
+import { codexProjects, codexTurnInputs } from "./meta.ts";
 import { leadAction, leadJoinPrompt, LEAD_HELP } from "./lead.ts";
 import { DB_PATH, GANG_HOME, PID_FILE, PORT, WEB_DIR } from "./paths.ts";
 
@@ -316,8 +316,9 @@ export function createHub(opts: { dbPath?: string; notify?: (t: string, b: strin
 
 export function runDaemon() {
   mkdirSync(GANG_HOME, { recursive: true });
-  const { server, jobs } = createHub();
+  const { server, jobs, core } = createHub();
   jobs.startPolling();
+  watchCodexSteers(core);
   server.on("error", (e: any) => {
     if (e.code === "EADDRINUSE") { console.error(`gang hub already running on :${PORT}`); process.exit(0); }
     throw e;
@@ -335,3 +336,20 @@ export function runDaemon() {
 }
 
 export { HUB, HUMAN, oneLine };
+
+/** Notice when you type into a Codex chat that's parked on call, and let the turn go on so your message is read. */
+export function watchCodexSteers(core: Core, ms = Number(process.env.GANG_STEER_POLL_MS ?? 1000)) {
+  let last: number | null = null;
+  const t = setInterval(() => {
+    try {
+      const parked = core.parkedCodexSessions();
+      const r = codexTurnInputs(parked.length ? last : null); // nothing parked: just keep up with the log
+      if (!r) return;
+      last = r.lastId;
+      for (const sid of r.threads) if (parked.includes(sid) && core.userSteered(sid))
+        console.log(`[${new Date().toISOString()}] you typed into ${sid} while it was on call; continuing its turn`);
+    } catch (e) { console.error(e); }
+  }, ms);
+  t.unref();
+  return () => clearInterval(t);
+}

@@ -36,6 +36,9 @@ Delivery and waking:
   a busy agent become one wake. Wakes are rate-limited (12 per agent per hour) and shown on the dashboard.
 - Codex agents stay on call for up to 8 hours after their last real turn (Team settings → Guardrails). Codex ends a
   wait after about an hour, so gang renews it just before then with a one-line turn ("on call").
+- Typing into a Codex chat that's on call works as usual. Codex slips your message into the open turn without telling
+  gang, so the hub watches Codex's own log (read-only) for that and lets the turn go on within about a second. Before
+  this, the chat sat at "Thinking" until you stopped it and sent again.
 
 ## Start
 Requires Node ≥ 24 (TypeScript runs directly; no build step).
@@ -74,8 +77,8 @@ me?" or "tell impl-1 to rerun with 8192" and it handles it, with no copying betw
 - **Follows through:** when it hands an agent something, it waits on call (renewed like the agents') until there's a
   real result: the task moving to review or done, or, without a task, the agent reporting something. A turn spent
   asking a teammate or waiting on a job doesn't count. An agent that stops without reporting is reminded once.
-  Then the lead decides the next step and tells you. While it waits, a Codex lead's chat holds what you type; the
-  dashboard's "Let me type to the lead" button frees it, and results still reach it later.
+  Then the lead decides the next step and tells you. You can type to it while it waits (see below); the dashboard's
+  "Let me type to the lead" button also ends the wait, and results still reach it later.
 - **Heads-ups:** when you message it, it gets a one-line note about anything new. Optionally (in the lead dialog, or with
   its `set_wake` action), the hub wakes its chat when something needs you.
 

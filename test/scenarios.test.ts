@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { DatabaseSync } from "node:sqlite";
 
 const CLI = resolve(import.meta.dirname, "../src/cli.ts");
 const HOME = mkdtempSync(join(tmpdir(), "gang-scn-"));
@@ -16,7 +17,10 @@ const WORK = realpathSync(mkdtempSync(join(tmpdir(), "gang-scn-repo-")));
 const PORT = "7795";
 const URL = `http://127.0.0.1:${PORT}`;
 // The hub renews a Codex on-call wait this long before the hook's deadline (production: 90 s before ~58 min).
-const env = { ...process.env, GANG_HOME: HOME, GANG_PORT: PORT, GANG_NO_NOTIFY: "1", GANG_RENEW_MARGIN_MS: "500" } as Record<string, string>;
+// A stand-in for Codex's own log DB (~/.codex/logs_2.sqlite), where a message typed into an open turn shows up.
+const CODEX_LOGS = join(HOME, "codex-logs.sqlite");
+const env = { ...process.env, GANG_HOME: HOME, GANG_PORT: PORT, GANG_NO_NOTIFY: "1", GANG_RENEW_MARGIN_MS: "500",
+  GANG_CODEX_LOGS: CODEX_LOGS, GANG_STEER_POLL_MS: "100" } as Record<string, string>;
 let daemon: ChildProcess;
 let codex: Client, claude: Client;
 const hooks = new Set<ChildProcess>();
@@ -67,6 +71,16 @@ async function onCall(name: string) {
   assert.fail(`${name} never went on call (status ${await status(name)})`);
 }
 async function drain(sid: string) { await as(sid, "inbox", {}); }
+
+const codexLogs = new DatabaseSync(CODEX_LOGS);
+codexLogs.exec(`CREATE TABLE logs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, ts_nanos INTEGER NOT NULL, level TEXT NOT NULL,
+  target TEXT NOT NULL, feedback_log_body TEXT, thread_id TEXT)`);
+/** What Codex logs when you send a message into a thread whose turn is still open (a "steer"). */
+function codexSteer(thread: string) {
+  codexLogs.prepare("INSERT INTO logs (ts, ts_nanos, level, target, feedback_log_body, thread_id) VALUES (?,?,?,?,?,?)").run(
+    Math.floor(Date.now() / 1000), 0, "DEBUG", "codex_core::session::handlers",
+    `session_loop{thread_id=${thread}}: Submission thread_id=${thread} submission_id=x operation="turn_input" parent_turn_id=None`, thread);
+}
 
 before(async () => {
   daemon = spawn(process.execPath, ["--no-warnings", CLI, "daemon"], { env, stdio: "ignore" });
@@ -517,4 +531,31 @@ test("Nov 16 portal-1: reopening a Claude session (no turn) doesn't leave it sho
   await hook("claude", "SessionStart", { session_id: "cl-notes", source: "resume" });
   await hook("claude", "UserPromptSubmit", { session_id: "cl-notes", prompt: "go" });
   assert.equal(await status("notes-1"), "working");
+});
+
+test("Nov 16 22:54 & 22:58: typing into the lead or an agent while it's on call doesn't sit at \"Thinking\"", async () => {
+  // agent on call → you type → Codex steers it into the parked turn; the turn must go on so the model reads it
+  const { pending } = await stop("cx-exp", 0); await onCall("explorer-1");
+  codexSteer("cx-exp");
+  const r = await Promise.race([pending, sleep(3000).then(() => null)]);
+  assert.ok(r, "the parked turn was released within seconds");
+  assert.match(reason(r)!, /user just sent you a message/);
+  assert.equal(await status("explorer-1"), "working");
+  // the lead waiting on delegated work: same thing (this is the 22:58 moltzap message)
+  await setupLead();
+  await freshLeadTurn("delegate something");
+  await leadDo({ action: "send", team: "Evals", to: "impl-1", body: "Investigate the seller wake path" });
+  const l = await leadStop(300);
+  assert.equal(l.result, null, "the lead is parked waiting on impl-1");
+  codexSteer("cx-lead");
+  const lr = await Promise.race([l.pending, sleep(3000).then(() => null)]);
+  assert.match(reason(lr)!, /user just sent you a message/, "the lead's turn goes on with your message");
+  // input to a chat that isn't parked (mid-turn steer, normal Codex behavior) is left alone
+  await prompt("cx-rev", "do a thing");
+  codexSteer("cx-rev"); await sleep(400);
+  assert.equal(await status("reviewer-1"), "working");
+  const s2 = await stop("cx-rev", 300);
+  assert.equal(s2.result, null, "an old steer doesn't release a later on-call wait");
+  await post("/api/wake", { to: "reviewer-1", reason: "cleanup" }); await s2.pending; await drain("cx-rev");
+  await post("/api/lead/release", { id: LEAD });
 });
