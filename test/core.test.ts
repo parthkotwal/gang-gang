@@ -490,3 +490,11 @@ test("codex on-call is renewed before the hook's timeout, until on_call_hours ru
   // Claude sessions are never renewed (their wait isn't cut off)
   assert.equal(await core.stopWait("s-plan", 200, never), null);
 });
+
+test("the Claude Stop hook is installed with a timeout covering the on-call wait (Claude Code's default is 10 min)", async () => {
+  const { claudeHooks, CLAUDE_ON_CALL_S } = await import("../src/install.ts");
+  const stop = claudeHooks().Stop[0].hooks[0] as any;
+  assert.equal(stop.async, true);
+  assert.equal(stop.asyncRewake, true);
+  assert.ok(stop.timeout >= CLAUDE_ON_CALL_S && CLAUDE_ON_CALL_S >= 8 * 3600, `timeout ${stop.timeout}s`);
+});

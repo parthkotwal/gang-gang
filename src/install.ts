@@ -42,20 +42,27 @@ export function isInstalled() {
   try { return readFileSync(CLAUDE_SETTINGS, "utf8").includes(CLI_PATH) && readFileSync(CODEX_CONFIG, "utf8").includes(CLI_PATH); } catch { return false; }
 }
 
-export function install() {
-  const dir = backup();
-  // Claude Code (CLI + desktop share ~/.claude/settings.json)
-  const cs = readJson(CLAUDE_SETTINGS);
+/** How long a Claude agent stays wakeable after a turn. Claude Code kills hooks after 10 min unless told otherwise. */
+export const CLAUDE_ON_CALL_S = 8 * 3600;
+export function claudeHooks() {
   const c = (event: string, extra: object = {}) => [{ hooks: [{ type: "command", command: hookCmd("claude", event), ...extra }] }];
-  cs.hooks = mergeHooks(cs.hooks, {
+  return {
     SessionStart: c("SessionStart", { timeout: 10 }),
     UserPromptSubmit: c("UserPromptSubmit", { timeout: 10 }),
     PostToolUse: c("PostToolUse", { timeout: 10 }),
     Notification: c("Notification", { timeout: 10 }),
     PreToolUse: [{ matcher: "Edit|Write|MultiEdit|NotebookEdit", hooks: [{ type: "command", command: hookCmd("claude", "PreToolUse"), timeout: 10 }] }],
     PermissionRequest: c("PermissionRequest", { timeout: 10 }),
-    Stop: c("Stop", { async: true, asyncRewake: true }),
-  });
+    // the on-call wait: without an explicit timeout Claude Code ends it (and the agent's wakeability) after 10 minutes
+    Stop: c("Stop", { async: true, asyncRewake: true, timeout: CLAUDE_ON_CALL_S }),
+  };
+}
+
+export function install() {
+  const dir = backup();
+  // Claude Code (CLI + desktop share ~/.claude/settings.json)
+  const cs = readJson(CLAUDE_SETTINGS);
+  cs.hooks = mergeHooks(cs.hooks, claudeHooks());
   writeJson(CLAUDE_SETTINGS, cs);
   try {
     execFileSync("claude", ["mcp", "remove", "-s", "user", "gang"], { stdio: "ignore" });

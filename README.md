@@ -34,6 +34,8 @@ Delivery and waking:
   (also when it was asleep and you later reopen it). Messages of kind `fyi`, findings and decisions don't wake.
   Broadcasts wake everyone only when you send them or when they're a question, answer or handoff. Several messages to
   a busy agent become one wake. Wakes are rate-limited (12 per agent per hour) and shown on the dashboard.
+- Claude agents stay wakeable for 8 hours after each turn (gang sets the Stop hook's timeout; Claude Code's default
+  would end it after 10 minutes).
 - Codex agents stay on call for up to 8 hours after their last real turn (Team settings → Guardrails). Codex ends a
   wait after about an hour, so gang renews it just before then with a one-line turn ("on call").
 - Typing into a Codex chat that's on call works as usual. Codex slips your message into the open turn without telling
