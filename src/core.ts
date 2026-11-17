@@ -700,7 +700,9 @@ export class Core {
     if (event === "SessionStart") {
       const w = this.waiters.get(sid);
       if (w) { this.waiters.delete(sid); w.resolve(null); }
-      this.setStatus(a, "working");
+      // Opening or resuming a chat fires this without any turn running; only a compaction happens mid-turn.
+      // Otherwise the agent shows as "working" until its next turn ends, which may be days away.
+      this.setStatus(a, p.source === "compact" ? "working" : "asleep");
       return { context: this.briefing(a) };
     }
     if (event === "UserPromptSubmit" || event === "PostToolUse") {

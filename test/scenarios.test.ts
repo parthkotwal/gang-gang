@@ -504,3 +504,17 @@ test("an agent blocked on you mid-task reaches the lead as an update, and the ta
   assert.match(reason(await l2.pending)!, /Submodule initialized at 730e70/);
   await onCall("explorer-1"); await post("/api/wake", { to: "explorer-1", reason: "cleanup" }); await s2.pending; await drain("cx-exp");
 });
+
+test("Nov 16 portal-1: reopening a Claude session (no turn) doesn't leave it showing as working forever", async () => {
+  // The Claude desktop app fires SessionStart when you open/resume a chat, even if you never send anything.
+  await hook("claude", "SessionStart", { session_id: "cl-notes", source: "resume" });
+  assert.notEqual(await status("notes-1"), "working", "opening the chat is not a turn");
+  // A compaction happens mid-turn, so the agent really is still working then.
+  await hook("claude", "UserPromptSubmit", { session_id: "cl-notes", prompt: "go" });
+  await hook("claude", "SessionStart", { session_id: "cl-notes", source: "compact" });
+  assert.equal(await status("notes-1"), "working");
+  // and a real turn after a resume still shows as working
+  await hook("claude", "SessionStart", { session_id: "cl-notes", source: "resume" });
+  await hook("claude", "UserPromptSubmit", { session_id: "cl-notes", prompt: "go" });
+  assert.equal(await status("notes-1"), "working");
+});
