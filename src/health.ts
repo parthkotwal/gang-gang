@@ -1,0 +1,86 @@
+// Is gang still hooked into the apps the way it expects? Gang leans on app behavior that isn't a public contract
+// (hook timeouts, Codex's log and transcript formats), so an app update can quietly break it. Check, and say so.
+import { DatabaseSync } from "node:sqlite";
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import type { Core } from "./core.ts";
+import { tailFile } from "./jobs.ts";
+import { now } from "./db.ts";
+
+export type Issue = { key: string; text: string; fix?: string; since: number; agent?: string };
+
+const MARK = "gang-gang";
+const ours = (h: any) => typeof h?.command === "string" && h.command.includes(MARK);
+function hooksFor(cfg: any, event: string): any[] {
+  return ((cfg?.hooks?.[event] ?? []) as any[]).flatMap((g) => (g.hooks ?? []) as any[]).filter(ours);
+}
+function readJson(p: string): any | null { try { return JSON.parse(readFileSync(p, "utf8")); } catch { return null; } }
+
+export function checkHealth(core: Core): Issue[] {
+  const t = now();
+  const out: Issue[] = [];
+  const add = (key: string, text: string, fix?: string) => out.push({ key, text, fix, since: t });
+  const claudePath = process.env.GANG_CLAUDE_SETTINGS ?? join(homedir(), ".claude", "settings.json");
+  const codexHome = process.env.CODEX_HOME ?? join(homedir(), ".codex");
+  const agents = core.agents();
+  const recent = (rt: string) => agents.filter((a) => a.runtime === rt && a.last_seen > t - 86_400_000);
+  const reinstall = "Run `gang init` to reinstall gang's hooks.";
+
+  // Claude Code hooks
+  if (recent("claude").length || existsSync(claudePath)) {
+    const cfg = readJson(claudePath);
+    const stop = hooksFor(cfg, "Stop")[0];
+    if (!cfg || !stop) add("cfg:claude-stop", "Gang's Claude Stop hook is missing, so Claude agents can't be woken or followed up.", reinstall);
+    else if (!(Number(stop.timeout) >= 8 * 3600)) add("cfg:claude-timeout", "Gang's Claude Stop hook has no long timeout, so Claude Code ends each agent's on-call wait after 10 minutes.", reinstall);
+    if (cfg && !hooksFor(cfg, "StopFailure").length) add("cfg:claude-stopfailure", "Gang doesn't hear when a Claude agent's turn dies on a usage limit or API error.", reinstall);
+    if (cfg && !hooksFor(cfg, "PostToolUse").length) add("cfg:claude-hooks", "Gang's Claude hooks are incomplete (no PostToolUse).", reinstall);
+  }
+  // Codex hooks
+  const codexHooks = join(codexHome, "hooks.json");
+  if (recent("codex").length || existsSync(codexHooks)) {
+    const cfg = readJson(codexHooks);
+    const stop = hooksFor(cfg, "Stop")[0];
+    if (!cfg || !stop) add("cfg:codex-stop", "Gang's Codex Stop hook is missing, so Codex agents can't stay on call.", reinstall);
+    if (cfg && !hooksFor(cfg, "UserPromptSubmit").length) add("cfg:codex-hooks", "Gang's Codex hooks are incomplete (no UserPromptSubmit).", reinstall);
+  }
+  // Codex's log: the only place a message typed into an on-call chat shows up (see watchCodexSteers)
+  const logs = process.env.GANG_CODEX_LOGS ?? join(codexHome, "logs_2.sqlite");
+  const codexActive = recent("codex").filter((a) => a.last_seen > t - 6 * 3600_000);
+  if (codexActive.length && existsSync(logs)) {
+    let n = -1;
+    try {
+      const db = new DatabaseSync(logs, { readOnly: true });
+      try {
+        n = Number((db.prepare(`SELECT COUNT(*) n FROM logs WHERE ts > ? AND target='codex_core::session::handlers'
+          AND feedback_log_body LIKE '%operation="turn_input"%'`).get(Math.floor(t / 1000) - 86_400) as any).n);
+      } finally { db.close(); }
+    } catch { n = -1; }
+    if (n <= 0) add("fmt:codex-logs", "Gang can't find your messages in Codex's log anymore, so typing into an on-call Codex chat may hang at “Thinking” again.",
+      "Codex probably changed its log format; tell Claude to update gang's watchCodexSteers.");
+  }
+  // Codex transcripts: where gang reads usage limits and whether a turn is still running. One turn can span hours
+  // (on-call renewals continue it), so the turn markers may be far back: check structure in the tail, markers deeper.
+  const files = codexActive.map((a) => a.transcript_path).filter((p): p is string => !!p && existsSync(p));
+  if (files.length) {
+    const shapeOk = files.every((p) => { const tail = tailFile(p, 200_000); return tail.length < 20_000 || tail.includes('"type":"event_msg"'); });
+    const markersOk = files.some((p) => { const tail = tailFile(p, 8_000_000); return tail.includes('"task_started"') || tail.includes('"task_complete"'); });
+    if (!shapeOk || !markersOk) add("fmt:codex-rollout", "Gang can't read Codex transcripts the way it expects, so it can't spot usage limits or finished turns.",
+      "Codex probably changed its transcript format; tell Claude to update gang's limits.ts.");
+  }
+  return out;
+}
+
+/** Refresh the config/format issues, keeping the ones gang notices on its own (e.g. a Claude chat dropping at 10 min). */
+export function refreshHealth(core: Core, tell = true) {
+  const found = checkHealth(core);
+  const keys = new Set(found.map((i) => i.key));
+  for (const k of [...core.issues.keys()]) if ((k.startsWith("cfg:") || k.startsWith("fmt:")) && !keys.has(k)) core.issues.delete(k);
+  for (const i of found) {
+    if (core.issues.has(i.key)) continue;
+    core.issues.set(i.key, i);
+    if (tell) for (const team of core.teams()) if (core.agents(team.id).length)
+      core.trip(team.id, `health:${i.key}`, `Gang problem: ${i.text}${i.fix ? ` ${i.fix}` : ""}`, "gang: something's wrong with gang");
+  }
+  return [...core.issues.values()];
+}

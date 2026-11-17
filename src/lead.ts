@@ -1,3 +1,4 @@
+import { fmtTime } from "./limits.ts";
 // The user's lead agent: one `lead` tool that can see and do everything the dashboard can, as the user.
 // Responses are deliberately compact (deltas, one-liners, caps) so the lead's context stays small.
 import type { Core } from "./core.ts";
@@ -65,11 +66,14 @@ export function leadAction(core: Core, jobs: Jobs, deps: { inspectAgent: Functio
 
     case "brief": {
       const teams = a.team ? [core.team(teamOf(a.team))!] : core.teams().filter((t) => core.agents(t.id).length);
-      const { approvals, unread } = core.needsYou();
+      const { approvals, unread, limited, stuck, issues } = core.needsYou();
       const db = core.db;
       const out: any = {
         needs_user: {
           approvals: approvals.map((x) => `${x.agent} (${x.team}) wants to ${clip(x.detail, 140)} — waiting ${ago(x.at)}; approve in ${x.app ?? "its app"}${x.session_title ? ` “${x.session_title}”` : ""}`),
+          ...(limited.length ? { out_of_usage: limited.map((x) => `${x.agent}: ${x.ready ? "limit has reset; the user must type “continue” in its chat" : `out of usage until ${fmtTime(x.until)}`} (${x.app ?? "its app"}${x.session_title ? ` “${x.session_title}”` : ""})`) } : {}),
+          ...(stuck.length ? { not_listening: stuck.map((x) => `${x.agent} has ${x.n} wake(s) it hasn't picked up since ${ago(x.since)}; only the user can resume it (${x.app ?? "its app"}${x.session_title ? ` “${x.session_title}”` : ""})`) } : {}),
+          ...(issues.length ? { gang_problems: issues.map((x) => `${x.text}${x.fix ? ` Fix: ${x.fix}` : ""}`) } : {}),
           messages: unread.slice(-10).map(msgLine),
           ...(unread.length > 10 ? { more_messages: unread.length - 10 } : {}),
         },

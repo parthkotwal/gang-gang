@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { now, slug } from "./db.ts";
 import { projectFor } from "./paths.ts";
 import { sessionMeta } from "./meta.ts";
+import { claudeResetAt, fmtTime, nudgeKind } from "./limits.ts";
 
 export const WAKE_LIMIT_PER_HOUR = Number(process.env.GANG_WAKE_LIMIT ?? 12);
 
@@ -45,6 +46,8 @@ export class Core {
   renewMarginMs = 90_000;
   onCallSince = new Map<string, number>(); // session_id -> start of the current on-call stretch (renewals keep it)
   leadWaiters = new Map<string, (text: string | null) => void>(); // lead session_id -> Stop-hook long-poll
+  /** Things wrong with gang's hookup to the apps (see health.ts), keyed so each shows once. */
+  issues = new Map<string, { key: string; text: string; fix?: string; since: number; agent?: string }>();
   leadNoticedAt = new Map<string, number>(); // lead id -> when it last got a notice (approvals are live state)
   /** Set while the lead acts on the user's behalf: everything recorded meanwhile is labeled "via <lead>". */
   via: string | null = null;
@@ -134,13 +137,13 @@ export class Core {
     }
   }
   /** Tell the user a guardrail stopped something (deduped for 10 min per key). */
-  trip(team: string, key: string, text: string) {
+  trip(team: string, key: string, text: string, title = `gang: guardrail (${key})`) {
     const recent = this.db.prepare(`SELECT 1 FROM messages WHERE team=? AND from_agent='gang' AND to_agent='human' AND kind='guardrail' AND body=? AND created > ?`)
       .get(team, text, now() - 600_000);
     this.activity(team, "guardrail", HUB, null, text);
     if (recent) return;
     this.db.prepare(`INSERT INTO messages (team, from_agent, to_agent, kind, body, created) VALUES (?,?,?,?,?,?)`).run(team, HUB, HUMAN, "guardrail", text, now());
-    this.notify(`gang: guardrail (${key})`, text.slice(0, 180));
+    this.notify(title, text.slice(0, 180));
     this.pokeLead(`guardrail in team ${team}: ${oneLine(text, 160)}`);
   }
 
@@ -372,9 +375,14 @@ export class Core {
         return held("ping_pong", `${from} and ${to} keep waking each other`,
           `${from} and ${to} have woken each other ${ab}+${ba} times in 30 min; wakes between them are held for now. Check whether they're stuck in a loop.`);
     }
+    const limited = target.limited_until
+      ? `${to} is out of usage${target.limited_until > now() ? ` until ${fmtTime(target.limited_until)}` : " (its limit has reset, but someone has to resume its chat)"}; ` +
+        `it will act on this once the user resumes it.`
+      : null;
     const waiter = target.session_id ? this.waiters.get(target.session_id) : undefined;
     // already has an undelivered wake: this message just joins it (one wake, not several)
     if (!waiter && opts.message && this.pendingWakes(target).length) {
+      if (limited) return { delivered: false, method: "waiting", note: limited };
       const busy = target.status === "working" || target.status === "waiting_permission";
       return { delivered: false, method: busy ? "pending" : "waiting",
         note: busy ? `${to} is busy; it will be woken when its turn ends.` : `${to} isn't on call right now; it will act on this when it's back.` };
@@ -397,7 +405,7 @@ export class Core {
     } else {
       method = "notified";
       // no point notifying the user about a wake they sent themselves (from the dashboard or CLI)
-      if (from !== HUMAN || this.via) this.notify(`gang: ${from} needs ${to}`, `${oneLine(reason, 140)} — open ${to}'s thread to wake it.`);
+      if ((from !== HUMAN || this.via) && !limited) this.notify(`gang: ${from} needs ${to}`, `${oneLine(reason, 140)} — open ${to}'s thread to wake it.`);
       this.db.prepare("UPDATE wakes SET method='notified' WHERE id=?").run(wakeId);
     }
     if (!opts.message) { // the wake message's activity row already exists; tag it as a wake
@@ -413,7 +421,7 @@ export class Core {
         ? `${to} is asleep (not listening for wakes), so it can't be resumed from here. Your message is in its inbox: open its thread in ${target.app ?? "its app"} and send anything to resume it.`
         : `${to} is asleep; the user was notified to wake it. Your message is in its inbox.`,
     }[method];
-    return { delivered: method === "on_call", method, note };
+    return { delivered: method === "on_call", method, note: limited ?? note };
   }
 
   private pendingWakes(a: Agent): Wake[] {
@@ -479,11 +487,19 @@ export class Core {
         }
         finish(null);
       }, renewable ? timeoutMs - this.renewMarginMs : timeoutMs);
+      const parkedAt = now();
       onCancel(() => {
         if (this.waiters.get(sid) === waiter) {
           this.waiters.delete(sid);
           const cur = this.agentBySession(sid);
           if (cur && cur.status === "on_call") this.setStatus(cur, "asleep");
+          // Claude Code killed the wait at its default 10-minute hook limit: this chat still has the old hook settings
+          const held = now() - parkedAt;
+          if (cur?.runtime === "claude" && held > 9.5 * 60_000 && held < 10.5 * 60_000)
+            this.issues.set(`claude10:${cur.name}`, { key: `claude10:${cur.name}`, agent: cur.name, since: now(),
+              text: `${cur.name}'s Claude chat stopped listening for wakes 10 minutes after its turn (Claude Code's default hook limit).`,
+              fix: `Close and reopen ${cur.name}'s chat so it loads gang's 8-hour hook setting.` });
+          else if (cur?.runtime === "claude" && held >= 10.5 * 60_000) this.issues.delete(`claude10:${cur.name}`);
         }
         finish(null);
       });
@@ -655,6 +671,7 @@ export class Core {
     if (lead) {
       this.db.prepare("UPDATE leads SET last_seen=?, transcript_path=COALESCE(?, transcript_path) WHERE id=?").run(now(), p.transcript_path ?? null, lead.id);
       if (event === "UserPromptSubmit" || event === "PostToolUse" || event === "SessionStart") { const w = this.leadWaiters.get(sid); if (w) { this.leadWaiters.delete(sid); w(null); } }
+      if (event === "UserPromptSubmit") this.recordPrompt("", `lead:${lead.name}`, String(p.prompt ?? ""));
       if (lead.status === "approved" && (event === "UserPromptSubmit" || event === "SessionStart")) return { context: this.leadNotice(lead) };
       return {};
     }
@@ -691,7 +708,21 @@ export class Core {
       return { deny: `[gang] ${short(paths[0])} is claimed by teammate ${c.agent}${c.note ? ` (${c.note})` : ""} until ` +
         `${new Date(c.expires).toLocaleTimeString()}. Coordinate first: \`send\` ${c.agent} a message (or ask the user) and edit after they release it.` };
     }
+    if (event === "StopFailure") {
+      // the turn died on an API error, so Stop (and the on-call wait) never ran
+      const err = String(p.error ?? "unknown");
+      if (/rate_limit/.test(err)) {
+        const text = `${p.error_details ?? ""} ${p.last_assistant_message ?? ""}`;
+        this.markLimited(a, claudeResetAt(text, now()), oneLine(text, 200));
+      } else {
+        this.setStatus(a, "asleep");
+        this.activity(a.team, "status", a.name, null, `its turn ended on an API error (${err}); it needs you to resume it`);
+      }
+      return {};
+    }
     if (event === "PostToolUse" || event === "UserPromptSubmit" || event === "SessionStart" || event === "Stop") this.clearApproval(a);
+    if ((event === "PostToolUse" || event === "UserPromptSubmit") && a.limited_until) this.clearLimit(a);
+    if (event === "UserPromptSubmit") this.recordPrompt(a.team, a.name, String(p.prompt ?? ""));
     if (event === "PostToolUse") this.engage(a);
     if (event === "UserPromptSubmit" && !String(p.prompt ?? "").includes("[gang]")) {
       this.db.prepare("UPDATE agents SET auto_turns=0 WHERE team=? AND name=?").run(a.team, a.name); // the user is back in the loop
@@ -770,7 +801,16 @@ export class Core {
     const approvals = (this.db.prepare("SELECT * FROM agents WHERE approval IS NOT NULL").all() as unknown as Agent[]).map((a) => ({ team: a.team, agent: a.name, app: a.app, session_title: a.title, ...JSON.parse(a.approval!) }));
     const unread = this.db.prepare(`SELECT m.* FROM messages m LEFT JOIN receipts r ON r.message_id=m.id AND r.agent='human'
       WHERE m.to_agent='human' AND r.read_at IS NULL ORDER BY m.id`).all() as unknown as Message[];
-    return { approvals, unread };
+    // out of usage: waiting for the reset, or reset and waiting for the user to resume the chat
+    const limited = (this.db.prepare("SELECT * FROM agents WHERE limited_until IS NOT NULL ORDER BY limited_until").all() as unknown as Agent[])
+      .map((a) => ({ team: a.team, agent: a.name, app: a.app, session_title: a.title, until: a.limited_until!, ready: a.limited_until! <= now() }));
+    // teammates (or the lead) needed an agent that wasn't listening, and it still hasn't picked it up
+    const stuck = (this.db.prepare(`SELECT w.team, w.to_agent AS agent, MIN(w.created) AS since, COUNT(*) AS n, a.app, a.title AS session_title
+      FROM wakes w JOIN agents a ON a.team=w.team AND a.name=w.to_agent
+      WHERE w.delivered_at IS NULL AND w.created < ? AND w.created > ? AND a.status NOT IN ('working','waiting_permission') AND a.limited_until IS NULL
+      GROUP BY w.team, w.to_agent`).all(now() - 5 * 60_000, now() - 3 * 86_400_000) as any[]);
+    const issues = [...this.issues.values()];
+    return { approvals, unread, limited, stuck, issues };
   }
   /** One-line hint injected when the user talks to their lead. */
   leadNotice(lead: Lead): string | null {
@@ -894,10 +934,92 @@ export class Core {
       }
       ready(f, [...lines, `- (no report to the user${f.nudged ? " even after a reminder" : ""}; use the lead tool's inspect action on ${a.name} to see what it did)`].join("\n"));
     }
+    this.deliverToLead();
+    return nudge;
+  }
+  /** If the lead is parked waiting, hand it whatever results are ready. */
+  deliverToLead() {
     const l = this.activeLead();
     const w = l?.session_id ? this.leadWaiters.get(l.session_id) : undefined;
     if (l && w) { const text = this.followupText(l.id); if (text) { this.leadWaiters.delete(l.session_id!); w(text); } }
-    return nudge;
+  }
+
+  // ---------- usage limits ----------
+  /** The agent's app hit its plan's usage limit: its turn stopped and only the user can resume it. */
+  markLimited(a: Agent, until: number | null, detail: string) {
+    const known = until !== null;
+    const u = until ?? now() + 5 * 3600_000; // plans reset within ~5 h; check back then if the app didn't say
+    const cur = this.agent(a.team, a.name);
+    if (cur?.limited_until && Math.abs(cur.limited_until - u) < 120_000) return;
+    this.db.prepare("UPDATE agents SET limited_until=?, limit_note=?, limit_told=0 WHERE team=? AND name=?").run(u, detail || null, a.team, a.name);
+    a.limited_until = u; a.limit_note = detail || null; a.limit_told = 0;
+    if (a.session_id) { const w = this.waiters.get(a.session_id); if (w) { this.waiters.delete(a.session_id); w.resolve(null); } }
+    this.setStatus(a, "asleep");
+    const when = known ? `until ${fmtTime(u)}` : "(the app didn't say until when)";
+    this.activity(a.team, "status", a.name, null, `ran out of usage ${when}; its turn stopped and it needs you to resume it`);
+    // the lead stops waiting on it
+    const open = this.db.prepare("SELECT * FROM followups WHERE team=? AND agent=? AND ready_at IS NULL").all(a.team, a.name) as any[];
+    for (const f of open) {
+      const lines = this.digest(a, f);
+      this.db.prepare("UPDATE followups SET ready_at=?, result=? WHERE id=?").run(now(),
+        [...lines, `- ${a.name} ran out of usage ${when} before finishing. Nothing more happens until the user resumes its chat.`].join("\n"), f.id);
+    }
+    if (open.length) this.deliverToLead();
+    // one note per burst (agents on the same plan usually run out together); the full list comes when it resets
+    const recent = this.db.prepare(`SELECT 1 FROM messages WHERE team=? AND from_agent=? AND to_agent=? AND kind='guardrail'
+      AND body LIKE '%ran out of usage%' AND created > ?`).get(a.team, HUB, HUMAN, now() - 600_000);
+    if (!recent) this.trip(a.team, `limit:${a.name}`, `${a.name} ran out of usage ${when}. Its turn stopped mid-work. ` +
+      `Gang will tell you when it (and any others that run out) can be resumed.`, "gang: out of usage");
+  }
+  clearLimit(a: Agent) {
+    this.db.prepare("UPDATE agents SET limited_until=NULL, limit_note=NULL, limit_told=0 WHERE team=? AND name=?").run(a.team, a.name);
+    a.limited_until = null; a.limit_note = null; a.limit_told = 0;
+  }
+  /** Once a limit has reset, tell the user once which chats need a "continue". */
+  limitTick() {
+    const due = this.db.prepare("SELECT * FROM agents WHERE limited_until IS NOT NULL AND limited_until <= ? AND limit_told=0").all(now()) as unknown as Agent[];
+    const byTeam = new Map<string, Agent[]>();
+    for (const a of due) byTeam.set(a.team, [...(byTeam.get(a.team) ?? []), a]);
+    for (const [team, list] of byTeam) {
+      const names = list.map((a) => `${a.name} (${a.app ?? a.runtime}${a.title ? ` “${a.title}”` : ""})`);
+      const body = `Usage has reset. ${list.length === 1 ? "This chat" : "These chats"} stopped mid-work when ${list.length === 1 ? "it" : "they"} ran out and ` +
+        `need you to send anything (e.g. “continue”) to pick up again: ${names.join(", ")}.`;
+      this.send(team, HUB, HUMAN, body, "guardrail", null, { wake: false });
+      this.notify("gang: usage has reset", `Resume ${list.map((a) => a.name).join(", ")} (type “continue” in each).`);
+      for (const a of list) this.db.prepare("UPDATE agents SET limit_told=1 WHERE team=? AND name=?").run(a.team, a.name);
+    }
+  }
+
+  // ---------- how often the user steps in ----------
+  recordPrompt(team: string, agent: string, text: string) {
+    if (!text.trim() || text.includes("[gang]")) return;
+    this.db.prepare("INSERT INTO prompts (team, agent, ts, nudge, text) VALUES (?,?,?,?,?)").run(team, agent, now(), nudgeKind(text), text.slice(0, 300));
+  }
+  /** Per day: what the user typed (and how much of it was nudging), and how wakes and lead hand-offs went. */
+  stepInStats(days = 7) {
+    const since = now() - days * 86_400_000;
+    const day = (t: number) => new Date(t).toLocaleDateString("en-CA");
+    const out = new Map<string, any>();
+    const row = (t: number) => { const k = day(t); if (!out.has(k)) out.set(k, { day: k, prompts: 0, nudges: 0, nudge_kinds: {} as Record<string, number>,
+      wakes_delivered: 0, wakes_missed: 0, handoffs: 0, handoffs_reminded: 0, handoffs_silent: 0 }); return out.get(k); };
+    for (const p of this.db.prepare("SELECT ts, nudge FROM prompts WHERE ts > ?").all(since) as any[]) {
+      const r = row(p.ts); r.prompts++;
+      if (p.nudge) { r.nudges++; r.nudge_kinds[p.nudge] = (r.nudge_kinds[p.nudge] ?? 0) + 1; }
+    }
+    for (const w of this.db.prepare("SELECT created, method FROM wakes WHERE created > ? AND method IS NOT NULL").all(since) as any[]) {
+      const r = row(w.created);
+      if (w.method === "on_call" || w.method === "pending") r.wakes_delivered++; else r.wakes_missed++;
+    }
+    for (const f of this.db.prepare("SELECT created, nudged, result FROM followups WHERE created > ? AND ask NOT LIKE '(update%'").all(since) as any[]) {
+      const r = row(f.created); r.handoffs++;
+      if (f.nudged) r.handoffs_reminded++;
+      if (String(f.result ?? "").includes("(no report to the user")) r.handoffs_silent++;
+    }
+    return [...out.values()].sort((a, b) => b.day.localeCompare(a.day));
+  }
+  /** Recent prompts that were nudges, to show what kind of stepping-in happened. */
+  recentNudges(limit = 20) {
+    return this.db.prepare("SELECT agent, ts, nudge, text FROM prompts WHERE nudge IS NOT NULL ORDER BY id DESC LIMIT ?").all(limit);
   }
   /** Results the lead hasn't seen yet, as continuation text (and marks them delivered). */
   followupText(leadId: string, mark = true): string | null {

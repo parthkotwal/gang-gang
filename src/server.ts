@@ -8,6 +8,8 @@ import { Jobs } from "./jobs.ts";
 import { openDb, now, type Agent } from "./db.ts";
 import { digest, readTranscript } from "./transcripts.ts";
 import { codexProjects, codexTurnInputs } from "./meta.ts";
+import { startWatch } from "./watch.ts";
+import { refreshHealth } from "./health.ts";
 import { leadAction, leadJoinPrompt, LEAD_HELP } from "./lead.ts";
 import { DB_PATH, GANG_HOME, PID_FILE, PORT, WEB_DIR } from "./paths.ts";
 
@@ -203,6 +205,7 @@ export function createHub(opts: { dbPath?: string; notify?: (t: string, b: strin
       decisions: core.decisions(T, true),
       claims: core.activeClaims(T),
       human: { messages: humanMsgs, unread: (humanMsgs as any[]).filter((m) => !m.read_at).length },
+      needs: (() => { const n = core.needsYou(); return { limited: n.limited.filter((x) => x.team === T), stuck: n.stuck.filter((x: any) => x.team === T), issues: n.issues }; })(),
     };
   }
 
@@ -249,6 +252,8 @@ export function createHub(opts: { dbPath?: string; notify?: (t: string, b: strin
           case "/api/codex-projects": return send(res, 200, { projects: codexProjects() });
           case "/api/roles": return send(res, 200, ROLES);
           case "/api/defaults": return send(res, 200, DEFAULT_SETTINGS);
+          case "/api/health": return send(res, 200, { issues: q.refresh ? refreshHealth(core, false) : [...core.issues.values()] });
+          case "/api/stats": return send(res, 200, { days: core.stepInStats(Number(q.days ?? 7)), recent_nudges: core.recentNudges(15) });
           case "/api/lead-prompt": return send(res, 200, { prompt: leadJoinPrompt(q.name || "lead") });
         }
       }
@@ -319,6 +324,7 @@ export function runDaemon() {
   const { server, jobs, core } = createHub();
   jobs.startPolling();
   watchCodexSteers(core);
+  startWatch(core);
   server.on("error", (e: any) => {
     if (e.code === "EADDRINUSE") { console.error(`gang hub already running on :${PORT}`); process.exit(0); }
     throw e;

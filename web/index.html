@@ -185,7 +185,7 @@
   <span class="grow"></span>
   <button id="newTeamBtn">＋ New team</button>
   <button class="primary" id="addAgentBtn">＋ Add agent</button>
-  <button class="needs" id="needsBtn" hidden title="Agents waiting for your approval"></button>
+  <button class="needs" id="needsBtn" hidden title="Things only you can do: approvals, chats to resume, problems with gang"></button>
   <button id="leadBtn" title="Your lead: an assistant chat that sees and acts on everything here for you"></button>
   <button id="pauseBtn" title="Pause: agents finish their current turn and nobody wakes anybody until you resume">Pause team</button>
   <button class="inboxBtn" id="inboxBtn">Inbox <span class="count" id="inboxCount" hidden></span></button>
@@ -197,6 +197,7 @@
   <button data-tab="decisions">Decisions<span class="n" id="nDecisions"></span></button>
   <button data-tab="jobs">Jobs<span class="n" id="nJobs"></span></button>
   <button data-tab="files">File claims<span class="n" id="nClaims"></span></button>
+  <button data-tab="health">Health<span class="n" id="nHealth"></span></button>
 </nav>
 <div class="holdbar leadbar" id="leadbar" hidden></div>
 <div class="holdbar" id="holdbar" hidden></div>
@@ -363,16 +364,18 @@ function render(force) {
   const nPending = S.leads.filter((l) => l.status === "pending").length;
   $("leadbar").hidden = !pendingLead && !lead?.waiting;
   if (!pendingLead && lead?.waiting) setHtml($("leadbar"), `<span>Your lead <b>${esc(lead.name)}</b> is on call${lead.waiting_on?.length ? `, waiting to hear back from ${lead.waiting_on.map(esc).join(", ")}` : ""}. ` +
-    `${lead.runtime === "codex" ? "Anything you type in its Codex chat waits until then." : ""}</span>` +
-    `${lead.runtime === "codex" ? ` <button class="small" onclick="releaseLead('${lead.id}')">Let me type to the lead</button>` : ""}`);
+    `You can still type to it; it reads your message right away.</span>` +
+    `${lead.runtime === "codex" ? ` <button class="small" onclick="releaseLead('${lead.id}')">Stop waiting</button>` : ""}`);
   if (pendingLead) setHtml($("leadbar"), `<span><b>${esc(pendingLead.name)}</b> wants to be your lead${leadWhere(pendingLead)}. Once approved it can see every team and act as you (messages, wakes, tasks, decisions, pause).` +
     `${lead ? ` <b>Approving replaces your current lead, ${esc(lead.name)}${leadWhere(lead)}.</b>` : ""}${nPending > 1 ? ` <span class="faint">(${nPending - 1} more request${nPending > 2 ? "s" : ""} after this)</span>` : ""}</span>` +
     ` <button class="small primary" onclick="leadDo('approve','${pendingLead.id}')">${lead ? "Approve & replace" : "Approve"}</button> <button class="small ghost" onclick="leadDo('reject','${pendingLead.id}')">Reject</button>`);
   $("leadBtn").textContent = lead ? `★ Lead: ${lead.name}` : "☆ Set up your lead";
   $("leadBtn").onclick = () => openLead();
-  const waiting = S.agents.filter((a) => a.approval);
-  $("needsBtn").hidden = !waiting.length;
-  $("needsBtn").textContent = `${waiting.length} waiting for approval`;
+  const nNeeds = S.agents.filter((a) => a.approval).length + (S.needs?.limited.filter((x) => x.ready).length ?? 0) +
+    (S.needs?.stuck.length ?? 0) + (S.needs?.issues.length ?? 0);
+  $("needsBtn").hidden = !nNeeds;
+  $("needsBtn").textContent = `${nNeeds} need${nNeeds === 1 ? "s" : ""} you`;
+  $("nHealth").textContent = S.needs?.issues.length || "";
   const open = S.tasks.filter((x) => !["done", "cancelled"].includes(x.status)).length;
   $("nTasks").textContent = open || ""; $("nDecisions").textContent = S.decisions.filter((d) => d.status === "active").length || "";
   $("nJobs").textContent = S.jobs.filter((j) => j.status === "running").length || ""; $("nClaims").textContent = S.claims.length || "";
@@ -382,7 +385,7 @@ function render(force) {
   const main = $("main");
   if (!force && main.contains(document.activeElement) && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) return;
   if (!S.teams.length) { setHtml(main, onboardingHtml()); return; }
-  const html = { overview: overviewHtml, tasks: tasksHtml, decisions: decisionsHtml, jobs: jobsHtml, files: filesHtml }[tab]();
+  const html = { overview: overviewHtml, tasks: tasksHtml, decisions: decisionsHtml, jobs: jobsHtml, files: filesHtml, health: healthHtml }[tab]();
   const drafts = formTeam === S.team ? snapForm(main) : {};
   formTeam = S.team;
   // bindFeed unclamps short items (changing heights), so it must run before keepScroll restores the view
@@ -391,6 +394,25 @@ function render(force) {
     restoreForm(main, drafts);
     if (tab === "overview") bindFeed();
   });
+}
+
+let statsCache = null, statsAt = 0;
+function healthHtml() {
+  if (Date.now() - statsAt > 60_000) { statsAt = Date.now(); fetch("/api/stats").then((r) => r.json()).then((j) => { statsCache = j; render(true); }); }
+  const issues = S.needs?.issues || [];
+  const days = statsCache?.days || [];
+  const pct = (a, b) => b ? `${Math.round(100 * a / b)}%` : "–";
+  const kinds = { continue: "“continue”", inbox: "“check your inbox”", status: "“are you done?”", relay: "telling the lead someone finished" };
+  return `<div class="grid2"><section class="panel"><h2>Gang's hookup to your apps</h2>${issues.length
+      ? issues.map((i) => `<div class="approval">${esc(i.text)}${i.fix ? `<div class="faint">${esc(i.fix)}</div>` : ""}</div>`).join("")
+      : `<div class="empty">No problems found. Gang checks its hooks and the app formats it relies on every 30 minutes, and flags Claude chats that still drop off call after 10 minutes.</div>`}
+      <div class="row" style="margin-top:8px"><span class="grow"></span><button class="small" onclick="api('/api/health?refresh=1').then(() => refresh()).then(() => render(true))">Check now</button></div></section>
+    <section class="panel"><h2>How much you had to step in</h2>${days.length ? `<table><tr><th>Day</th><th>You typed</th><th>Nudges</th><th>Wakes that reached the agent</th><th>Lead hand-offs</th><th>Needed a reminder</th></tr>
+      ${days.map((d) => `<tr><td>${esc(d.day)}</td><td>${d.prompts}</td><td title="${esc(Object.entries(d.nudge_kinds).map(([k, v]) => `${v}× ${kinds[k] || k}`).join(", "))}">${d.nudges}${d.prompts ? ` <span class="faint">(${pct(d.nudges, d.prompts)})</span>` : ""}</td>
+        <td>${d.wakes_delivered} of ${d.wakes_delivered + d.wakes_missed}</td><td>${d.handoffs}</td><td>${d.handoffs_reminded}${d.handoffs_silent ? ` <span class="faint">(${d.handoffs_silent} silent)</span>` : ""}</td></tr>`).join("")}</table>
+      <div class="small muted" style="margin-top:8px">Nudges are things you typed only to keep agents moving: “continue”, “check your inbox”, “are you done?”, or telling the lead an agent finished. Gang should make these rare.</div>
+      ${(statsCache.recent_nudges || []).length ? `<div class="small" style="margin-top:10px"><b>Recent nudges</b>${statsCache.recent_nudges.slice(0, 8).map((n) => `<div class="faint">${esc(n.agent.replace(/^lead:/, "lead "))} · ${ago(n.ts)}: “${esc(n.text.slice(0, 80))}”</div>`).join("")}</div>` : ""}`
+      : `<div class="empty">${statsCache ? "Nothing recorded yet. Gang counts what you type to agents from now on." : "Loading…"}</div>`}</section></div>`;
 }
 
 function onboardingHtml() {
@@ -405,7 +427,10 @@ function onboardingHtml() {
 }
 
 function agentCard(a) {
-  const [label, cls, tip] = (STATUS[a.status] || STATUS.offline)(a);
+  const [label, cls, tip] = a.limited_until
+    ? (a.limited_until > S.now ? [`Out of usage until ${resetAt(a.limited_until)}`, "s-waiting_permission", "Its app's plan limit stopped its turn. Gang tells you when it resets; then type “continue” in its chat."]
+      : ["Limit reset · needs you", "s-waiting_permission", "Its usage limit has reset. Type anything (e.g. “continue”) in its chat to resume it."])
+    : (STATUS[a.status] || STATUS.offline)(a);
   const tasks = S.tasks.filter((x) => x.owner === a.name && !["done", "cancelled"].includes(x.status));
   const claims = S.claims.filter((c) => c.agent === a.name);
   const jobs = S.jobs.filter((j) => j.owner === a.name && j.status === "running");
@@ -687,11 +712,22 @@ $("inboxBtn").onclick = () => toggleInbox(!$("inbox").classList.contains("open")
 $("needsBtn").onclick = () => toggleInbox(true);
 $("pauseBtn").onclick = () => setPaused(!S.settings?.paused);
 async function setPaused(p) { await api("/api/teams/pause", { paused: p }); toast(p ? "Team paused" : "Team resumed"); await refresh(); render(true); }
+function resetAt(t) { const d = new Date(t); const time = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  return new Date().toDateString() === d.toDateString() ? time : `${d.toLocaleDateString([], { weekday: "short" })} ${time}`; }
+function where(x) { return `${esc(x.app || "its app")}${x.session_title ? ` → “${esc(x.session_title)}”` : ""}`; }
 function waitingHtml() {
   const w = S.agents.filter((a) => a.approval);
-  if (!w.length) return "";
-  return `<div style="padding:10px 0;border-bottom:1px solid var(--line)"><div class="small" style="font-weight:700;color:var(--perm);margin-bottom:6px">WAITING ON YOU</div>${w.map((a) =>
-    `<div class="approval">${avatar(a.name, true)} <b style="color:inherit">${esc(a.name)}</b> · ${ago(a.approval.at)}<br>${esc(a.approval.detail)}<div class="faint">Open ${esc(appLabel(a))}${a.title ? ` → “${esc(a.title)}”` : ""} to approve or deny.</div></div>`).join("")}</div>`;
+  const n = S.needs || { limited: [], stuck: [], issues: [] };
+  const block = (title, items) => items.length ? `<div class="small" style="font-weight:700;color:var(--perm);margin:6px 0">${title}</div>${items.join("")}` : "";
+  const html = block("WAITING FOR YOUR APPROVAL", w.map((a) =>
+    `<div class="approval">${avatar(a.name, true)} <b style="color:inherit">${esc(a.name)}</b> · ${ago(a.approval.at)}<br>${esc(a.approval.detail)}<div class="faint">Open ${esc(appLabel(a))}${a.title ? ` → “${esc(a.title)}”` : ""} to approve or deny.</div></div>`)) +
+    block("OUT OF USAGE", n.limited.map((x) => `<div class="approval">${avatar(x.agent, true)} <b style="color:inherit">${esc(x.agent)}</b> · ${x.ready
+      ? `limit has reset<div class="faint">Type “continue” in ${where(x)} to resume it.</div>`
+      : `until ${resetAt(x.until)}<div class="faint">Its turn stopped. Gang will tell you when it can be resumed.</div>`}</div>`)) +
+    block("NOT LISTENING", n.stuck.map((x) => `<div class="approval">${avatar(x.agent, true)} <b style="color:inherit">${esc(x.agent)}</b> · ${x.n} wake${x.n > 1 ? "s" : ""} waiting since ${ago(x.since)}
+      <div class="faint">A teammate or your lead needs it, but it isn't on call. Type “check your gang inbox” in ${where(x)}.</div></div>`)) +
+    block("PROBLEMS WITH GANG", n.issues.map((i) => `<div class="approval">${esc(i.text)}${i.fix ? `<div class="faint">${esc(i.fix)}</div>` : ""}</div>`));
+  return html ? `<div style="padding:10px 0;border-bottom:1px solid var(--line)">${html}</div>` : "";
 }
 function renderInbox() {
   document.querySelectorAll(".msg .reply textarea").forEach((ta) => { if (openReplies.has(Number(ta.dataset.id))) openReplies.set(Number(ta.dataset.id), ta.value); });

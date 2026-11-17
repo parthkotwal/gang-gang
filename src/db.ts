@@ -12,6 +12,7 @@ export interface Agent {
   title: string | null; model: string | null; effort: string | null; app: string | null;
   branch: string | null; folders: string | null; meta_at: number | null;
   approval: string | null; auto_turns: number; wakeable: number;
+  limited_until: number | null; limit_note: string | null; limit_told: number;
 }
 export interface Message {
   id: number; team: string; from_agent: string; to_agent: string; kind: string;
@@ -131,6 +132,15 @@ export function openDb(path: string): DatabaseSync {
   ensureColumn(db, "followups", "nudged", "INTEGER NOT NULL DEFAULT 0");  // asked once to report back
   ensureColumn(db, "followups", "reported_upto", "INTEGER NOT NULL DEFAULT 0"); // interim updates already passed on
   db.exec("UPDATE followups SET touched=created WHERE touched=0");
+  // v7: out of usage (the app's plan limit): until when, and whether the user was told it can be resumed
+  ensureColumn(db, "agents", "limited_until", "INTEGER");
+  ensureColumn(db, "agents", "limit_note", "TEXT");
+  ensureColumn(db, "agents", "limit_told", "INTEGER NOT NULL DEFAULT 0");
+  // v7: what the user typed to agents, to measure how often they had to step in
+  db.exec(`CREATE TABLE IF NOT EXISTS prompts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, team TEXT NOT NULL, agent TEXT NOT NULL, ts INTEGER NOT NULL,
+    nudge TEXT, text TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS prompts_ts ON prompts(ts);`);
   return db;
 }
 

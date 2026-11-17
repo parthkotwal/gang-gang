@@ -120,8 +120,25 @@ messages. Your own messages and wakes always work. Every time a guardrail stops 
    - **Decisions**: record, replace, retract
    - **Jobs**: live progress and logs
    - **File claims**: see and release claims
+   - **Health**: problems with gang's hookup to your apps, and how often you had to step in each day (typing
+     “continue”, “check your inbox”, “are you done?”, or telling the lead someone finished), plus how many wakes
+     actually reached their agent
 5. **Inbox** (top right): messages addressed to you, plus team findings and decisions. Reply inline. Optional desktop
    notifications.
+6. **N need you** (top bar): everything only you can do, in one list: permission prompts, chats to resume after a
+   usage limit, agents a teammate or your lead is waiting on that aren't listening, and problems with gang.
+
+## Keeping itself honest
+- **Usage limits.** When an agent's plan runs out, its turn just stops and no hook runs, so only you can restart it.
+  Gang spots it (Claude: the `StopFailure` hook; Codex: the usage-limit error in its transcript), shows the agent as
+  out of usage until the reset time, tells the lead instead of leaving it waiting, and tells teammates who message it.
+  You get one note when agents run out, and one when the limit resets, listing the chats to send “continue” to.
+- **Status that drifted.** An agent shown as working whose turn already ended (an app closed mid-turn, an error) is
+  corrected within a few minutes.
+- **Health checks.** Gang relies on app behavior that isn't a public contract: hook timeouts, Codex's log and
+  transcript formats. Every 30 minutes it checks its hooks are installed with the right settings and that those
+  formats still look as expected, and tells you (once) if something broke after an app update. It also flags a Claude
+  chat that still drops off call after 10 minutes (it needs reopening to pick up the 8-hour hook setting).
 
 The CLI mirrors this: `gang new <team> [folders…]`, `gang teams`, `gang join <name> <role> [--team T] [--existing]`,
 `gang ls`, `gang send`, `gang wake`, `gang inbox`, `gang run --as <agent> -- <cmd>`, `gang jobs`. Run `gang` for help.
@@ -131,6 +148,7 @@ The CLI mirrors this: `gang new <team> [folders…]`, `gang teams`, `gang join <
 
 ## Layout
 - `src/core.ts`: hub logic (teams, agents, messages, wakes, tasks, decisions, claims, hooks)
+- `src/watch.ts`, `src/limits.ts`, `src/health.ts`: background checks (usage limits, status drift, gang's health)
 - `src/lead.ts`: the lead's tool (briefings, acting as you) and its join prompt
 - `skills/gang-lead/`: the lead skill
 - `src/meta.ts`: session titles, models and app info from Codex's state DB and Claude transcripts

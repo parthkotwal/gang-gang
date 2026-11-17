@@ -4,7 +4,7 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, realpathSync } from "node:fs";
+import { appendFileSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -20,7 +20,8 @@ const URL = `http://127.0.0.1:${PORT}`;
 // A stand-in for Codex's own log DB (~/.codex/logs_2.sqlite), where a message typed into an open turn shows up.
 const CODEX_LOGS = join(HOME, "codex-logs.sqlite");
 const env = { ...process.env, GANG_HOME: HOME, GANG_PORT: PORT, GANG_NO_NOTIFY: "1", GANG_RENEW_MARGIN_MS: "500",
-  GANG_CODEX_LOGS: CODEX_LOGS, GANG_STEER_POLL_MS: "100" } as Record<string, string>;
+  GANG_CODEX_LOGS: CODEX_LOGS, GANG_STEER_POLL_MS: "100", GANG_WATCH_MS: "150", GANG_WATCH_FIRST_MS: "100",
+  GANG_CLAUDE_SETTINGS: join(HOME, "claude-settings.json"), CODEX_HOME: join(HOME, "codex-home") } as Record<string, string>;
 let daemon: ChildProcess;
 let codex: Client, claude: Client;
 const hooks = new Set<ChildProcess>();
@@ -558,4 +559,33 @@ test("Nov 16 22:54 & 22:58: typing into the lead or an agent while it's on call 
   assert.equal(s2.result, null, "an old steer doesn't release a later on-call wait");
   await post("/api/wake", { to: "reviewer-1", reason: "cleanup" }); await s2.pending; await drain("cx-rev");
   await post("/api/lead/release", { id: LEAD });
+});
+
+test("Nov 17: agents that run out of usage show up as needing you, through the real hooks and the hub's watcher", async () => {
+  // Claude: the turn dies on the limit → Claude Code fires StopFailure instead of Stop
+  await hook("claude", "UserPromptSubmit", { session_id: "cl-notes", prompt: "summarize" });
+  await hook("claude", "StopFailure", { session_id: "cl-notes", error: "rate_limit", error_details: "You've hit your limit · resets 3pm (America/Los_Angeles)" });
+  let st = await state();
+  assert.equal(st.agents.find((a: any) => a.name === "notes-1").status, "asleep", "not stuck on working");
+  assert.ok(st.needs.limited.some((x: any) => x.agent === "notes-1"));
+  // Codex: no hook fires; the hub reads it from the transcript
+  const rollout = join(HOME, "rollout-exp.jsonl");
+  writeFileSync(rollout, JSON.stringify({ timestamp: new Date().toISOString(), type: "event_msg", payload: { type: "task_started" } }) + "\n");
+  await hook("codex", "PostToolUse", { session_id: "cx-exp", tool_name: "shell", tool_input: { command: "ls" }, transcript_path: rollout });
+  await sleep(400);
+  appendFileSync(rollout, JSON.stringify({ timestamp: new Date().toISOString(), type: "event_msg", payload: { type: "task_complete",
+    error: { message: "You’ve hit your usage limit. … try again at 1:31 AM.", codex_error_info: "usage_limit_exceeded" } } }) + "\n");
+  for (let i = 0; i < 30 && !(await state()).needs.limited.some((x: any) => x.agent === "explorer-1"); i++) await sleep(100);
+  st = await state();
+  assert.ok(st.needs.limited.some((x: any) => x.agent === "explorer-1"), "the watcher spotted explorer-1's limit");
+  const s = await as("cx-plan", "send", { to: "explorer-1", body: "can you check the gateway?" });
+  assert.match(s.note, /out of usage until/, "the sender learns why it won't act");
+  // you type "continue" in each chat → both are back
+  await hook("claude", "UserPromptSubmit", { session_id: "cl-notes", prompt: "continue" });
+  await prompt("cx-exp", "continue");
+  st = await state();
+  assert.equal(st.needs.limited.length, 0);
+  const stats = await (await fetch(`${URL}/api/stats`)).json();
+  assert.ok(stats.days[0].nudge_kinds.continue >= 2, "your two “continue”s are counted as stepping in");
+  await drain("cx-exp"); await as(null, "inbox", {});
 });

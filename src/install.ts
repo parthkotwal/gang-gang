@@ -55,6 +55,8 @@ export function claudeHooks() {
     PermissionRequest: c("PermissionRequest", { timeout: 10 }),
     // the on-call wait: without an explicit timeout Claude Code ends it (and the agent's wakeability) after 10 minutes
     Stop: c("Stop", { async: true, asyncRewake: true, timeout: CLAUDE_ON_CALL_S }),
+    // fires instead of Stop when a turn dies on an API error, e.g. the plan's usage limit
+    StopFailure: c("StopFailure", { timeout: 10 }),
   };
 }
 
