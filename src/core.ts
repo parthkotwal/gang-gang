@@ -23,7 +23,7 @@ export const DEFAULT_SETTINGS = {
   max_running_jobs: 4,                 // per team
   max_job_hours: 0,                    // kill jobs running longer than this (0 = no limit)
   approval_nudge_s: 45,                // notify you when an approval has waited this long
-  on_call_hours: 8,                    // keep Codex agents on call this long after their last real turn (0 = ~1 h)
+  on_call_hours: 24,                   // keep Codex agents on call this long after their last real turn (0 = ~1 h)
 };
 export type Settings = typeof DEFAULT_SETTINGS;
 export const HUMAN = "human";
@@ -503,7 +503,7 @@ export class Core {
           if (cur?.runtime === "claude" && held > 9.5 * 60_000 && held < 10.5 * 60_000)
             this.issues.set(`claude10:${cur.name}`, { key: `claude10:${cur.name}`, agent: cur.name, since: now(),
               text: `${cur.name}'s Claude chat stopped listening for wakes 10 minutes after its turn (Claude Code's default hook limit).`,
-              fix: `Close and reopen ${cur.name}'s chat so it loads gang's 8-hour hook setting.` });
+              fix: `Close and reopen ${cur.name}'s chat so it loads gang's on-call hook setting.` });
           else if (cur?.runtime === "claude" && held >= 10.5 * 60_000) this.issues.delete(`claude10:${cur.name}`);
         }
         finish(null);

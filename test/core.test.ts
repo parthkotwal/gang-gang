@@ -497,5 +497,5 @@ test("the Claude Stop hook is installed with a timeout covering the on-call wait
   const stop = claudeHooks().Stop[0].hooks[0] as any;
   assert.equal(stop.async, true);
   assert.equal(stop.asyncRewake, true);
-  assert.ok(stop.timeout >= CLAUDE_ON_CALL_S && CLAUDE_ON_CALL_S >= 8 * 3600, `timeout ${stop.timeout}s`);
+  assert.ok(stop.timeout >= CLAUDE_ON_CALL_S && CLAUDE_ON_CALL_S >= 24 * 3600, `timeout ${stop.timeout}s`);
 });

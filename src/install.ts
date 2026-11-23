@@ -43,7 +43,7 @@ export function isInstalled() {
 }
 
 /** How long a Claude agent stays wakeable after a turn. Claude Code kills hooks after 10 min unless told otherwise. */
-export const CLAUDE_ON_CALL_S = 8 * 3600;
+export const CLAUDE_ON_CALL_S = 24 * 3600;
 export function claudeHooks() {
   const c = (event: string, extra: object = {}) => [{ hooks: [{ type: "command", command: hookCmd("claude", event), ...extra }] }];
   return {

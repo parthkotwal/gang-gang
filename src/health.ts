@@ -7,6 +7,7 @@ import { join } from "node:path";
 import type { Core } from "./core.ts";
 import { tailFile } from "./jobs.ts";
 import { now } from "./db.ts";
+import { CLAUDE_ON_CALL_S } from "./install.ts";
 
 export type Issue = { key: string; text: string; fix?: string; since: number; agent?: string };
 
@@ -32,7 +33,9 @@ export function checkHealth(core: Core): Issue[] {
     const cfg = readJson(claudePath);
     const stop = hooksFor(cfg, "Stop")[0];
     if (!cfg || !stop) add("cfg:claude-stop", "Gang's Claude Stop hook is missing, so Claude agents can't be woken or followed up.", reinstall);
-    else if (!(Number(stop.timeout) >= 8 * 3600)) add("cfg:claude-timeout", "Gang's Claude Stop hook has no long timeout, so Claude Code ends each agent's on-call wait after 10 minutes.", reinstall);
+    else if (!(Number(stop.timeout) >= CLAUDE_ON_CALL_S)) add("cfg:claude-timeout", Number(stop.timeout) > 600
+      ? `Gang's Claude Stop hook keeps agents on call for only ${Math.round(Number(stop.timeout) / 3600)} h, less than gang expects.`
+      : "Gang's Claude Stop hook has no long timeout, so Claude Code ends each agent's on-call wait after 10 minutes.", reinstall);
     if (cfg && !hooksFor(cfg, "StopFailure").length) add("cfg:claude-stopfailure", "Gang doesn't hear when a Claude agent's turn dies on a usage limit or API error.", reinstall);
     if (cfg && !hooksFor(cfg, "PostToolUse").length) add("cfg:claude-hooks", "Gang's Claude hooks are incomplete (no PostToolUse).", reinstall);
   }

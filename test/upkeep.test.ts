@@ -13,6 +13,7 @@ const { openDb } = await import("../src/db.ts");
 const { codexResetAt, claudeResetAt, nudgeKind, rolloutEvents } = await import("../src/limits.ts");
 const { Tailer, scanCodexLimits, reconcileStatus } = await import("../src/watch.ts");
 const { checkHealth } = await import("../src/health.ts");
+const { CLAUDE_ON_CALL_S } = await import("../src/install.ts");
 
 function setup() {
   const notes: string[] = [];
@@ -136,7 +137,11 @@ test("health: a missing hook timeout or StopFailure hook is reported with the fi
   assert.ok(keys.includes("cfg:claude-timeout"), keys.join());
   assert.ok(keys.includes("cfg:claude-stopfailure"));
   const full = { hooks: { Stop: cmd("Stop"), PostToolUse: cmd("PostToolUse"), StopFailure: cmd("StopFailure") } };
+  // an older install (8 h) is flagged so `gang init` brings it up to the current window
   full.hooks.Stop[0].hooks[0] = { ...full.hooks.Stop[0].hooks[0], timeout: 28800 } as any;
+  writeFileSync(settings, JSON.stringify(full));
+  assert.match(checkHealth(core).find((i) => i.key === "cfg:claude-timeout")?.text ?? "", /only 8 h/);
+  full.hooks.Stop[0].hooks[0] = { ...full.hooks.Stop[0].hooks[0], timeout: CLAUDE_ON_CALL_S } as any;
   writeFileSync(settings, JSON.stringify(full));
   assert.deepEqual(checkHealth(core).map((i) => i.key), []);
   delete process.env.GANG_CLAUDE_SETTINGS; delete process.env.CODEX_HOME;

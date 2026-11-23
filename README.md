@@ -34,10 +34,12 @@ Delivery and waking:
   (also when it was asleep and you later reopen it). Messages of kind `fyi`, findings and decisions don't wake.
   Broadcasts wake everyone only when you send them or when they're a question, answer or handoff. Several messages to
   a busy agent become one wake. Wakes are rate-limited (12 per agent per hour) and shown on the dashboard.
-- Claude agents stay wakeable for 8 hours after each turn (gang sets the Stop hook's timeout; Claude Code's default
+- Claude agents stay wakeable for 24 hours after each turn (gang sets the Stop hook's timeout; Claude Code's default
   would end it after 10 minutes).
-- Codex agents stay on call for up to 8 hours after their last real turn (Team settings → Guardrails). Codex ends a
-  wait after about an hour, so gang renews it just before then with a one-line turn ("on call").
+- Codex agents stay on call for up to 24 hours after their last real turn (Team settings → Guardrails), so an agent
+  you used yesterday afternoon still hears the lead the next morning. Codex ends a wait after about an hour, so gang
+  renews it just before then with a one-line turn ("on call"). Each renewal re-reads the chat's context, mostly from
+  cache; lower the setting to trade that for agents that need you to type to them after a quiet stretch.
 - Typing into a Codex chat that's on call works as usual. Codex slips your message into the open turn without telling
   gang, so the hub watches Codex's own log (read-only) for that and lets the turn go on within about a second. Before
   this, the chat sat at "Thinking" until you stopped it and sent again.
@@ -141,7 +143,7 @@ messages. Your own messages and wakes always work. Every time a guardrail stops 
 - **Health checks.** Gang relies on app behavior that isn't a public contract: hook timeouts, Codex's log and
   transcript formats. Every 30 minutes it checks its hooks are installed with the right settings and that those
   formats still look as expected, and tells you (once) if something broke after an app update. It also flags a Claude
-  chat that still drops off call after 10 minutes (it needs reopening to pick up the 8-hour hook setting).
+  chat that still drops off call after 10 minutes (it needs reopening to pick up gang's hook setting).
 
 The CLI mirrors this: `gang new <team> [folders…]`, `gang teams`, `gang join <name> <role> [--team T] [--existing]`,
 `gang ls`, `gang send`, `gang wake`, `gang inbox`, `gang run --as <agent> -- <cmd>`, `gang jobs`. Run `gang` for help.
