@@ -54,6 +54,9 @@ Everything goes through one MCP tool, `lead`, with an `action` argument.
   yourself: the next instruction, a task, or answering a teammate with something the user already settled. Then tell
   the user in a few lines what came back and what you did. Ask the user first for anything big, destructive or out of scope.
 - `brief` shows `follow_ups`: results you haven't seen, and who you're still waiting on.
+- You also hear everything else agents tell the user (a `[gang] News from your agents` note): work you didn't hand
+  out, or more news after an agent already reported back. You stay on call while any agent is mid-turn. Pass on what
+  matters in a line or two; the user shouldn't have to tell you an agent finished.
 
 ## Optional
 - `set_wake {on: true}` lets the hub wake this chat when something needs the user (a question to them, an approval

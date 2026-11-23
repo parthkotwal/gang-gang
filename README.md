@@ -81,7 +81,10 @@ me?" or "tell impl-1 to rerun with 8192" and it handles it, with no copying betw
   asking a teammate or waiting on a job doesn't count. An agent that stops without reporting is reminded once.
   Then the lead decides the next step and tells you. You can type to it while it waits (see below); the dashboard's
   "Let me type to the lead" button also ends the wait, and results still reach it later.
-- **Heads-ups:** when you message it, it gets a one-line note about anything new. Optionally (in the lead dialog, or with
+- **Hears everything agents tell you:** work it didn't hand out, and anything after an agent's first report (a
+  "still running" followed by "done"). It stays on call while any agent is mid-turn, and messages to you are passed to
+  it in batches (about 20 s), so you shouldn't have to tell the lead that someone finished.
+- **Heads-ups:** when you message it, it gets what's new (including the text of anything agents told you). Optionally (in the lead dialog, or with
   its `set_wake` action), the hub wakes its chat when something needs you.
 
 ## Approvals

@@ -20,7 +20,7 @@ const URL = `http://127.0.0.1:${PORT}`;
 // A stand-in for Codex's own log DB (~/.codex/logs_2.sqlite), where a message typed into an open turn shows up.
 const CODEX_LOGS = join(HOME, "codex-logs.sqlite");
 const env = { ...process.env, GANG_HOME: HOME, GANG_PORT: PORT, GANG_NO_NOTIFY: "1", GANG_RENEW_MARGIN_MS: "500",
-  GANG_CODEX_LOGS: CODEX_LOGS, GANG_STEER_POLL_MS: "100", GANG_WATCH_MS: "150", GANG_WATCH_FIRST_MS: "100",
+  GANG_CODEX_LOGS: CODEX_LOGS, GANG_STEER_POLL_MS: "100", GANG_WATCH_MS: "150", GANG_WATCH_FIRST_MS: "100", GANG_LEAD_BATCH_MS: "200",
   GANG_CLAUDE_SETTINGS: join(HOME, "claude-settings.json"), CODEX_HOME: join(HOME, "codex-home") } as Record<string, string>;
 let daemon: ChildProcess;
 let codex: Client, claude: Client;
@@ -72,6 +72,15 @@ async function onCall(name: string) {
   assert.fail(`${name} never went on call (status ${await status(name)})`);
 }
 async function drain(sid: string) { await as(sid, "inbox", {}); }
+const SIDS: Record<string, string> = { "planner-1": "cx-plan", "impl-1": "cx-impl", "reviewer-1": "cx-rev", "explorer-1": "cx-exp" };
+/** End any turn earlier tests left running (the lead stays on call while anyone is mid-turn). */
+async function idleAll() {
+  for (const a of (await state()).agents) {
+    if (a.status !== "working") continue;
+    if (SIDS[a.name]) { const { pending } = await stop(SIDS[a.name], 0, 1500); await onCall(a.name); await post("/api/agent/release", { name: a.name }); await pending; }
+    else { const p = hook("claude", "Stop", { session_id: "cl-notes" }, 1500); await sleep(150); await post("/api/agent/release", { name: a.name }); await p; }
+  }
+}
 
 const codexLogs = new DatabaseSync(CODEX_LOGS);
 codexLogs.exec(`CREATE TABLE logs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, ts_nanos INTEGER NOT NULL, level TEXT NOT NULL,
@@ -332,6 +341,7 @@ test("lead: a delegate's turn that ends before it even saw the request doesn't c
 
 test("lead: with nothing delegated (and wake-on-needs off) its turn just ends, so you can keep typing to it", async () => {
   await setupLead();
+  await idleAll();
   await leadDo({ action: "brief" }); // nothing left over from earlier tests
   await prompt("cx-lead", "what's up?");
   const l = await leadStop(3000);
@@ -492,6 +502,7 @@ test("the lead's on-call is renewed while it waits on delegated work, and you ca
   await prompt("cx-rev", "(woken)"); await toolUse("cx-rev"); await drain("cx-rev");
   await as("cx-rev", "send", { to: "human", body: "Review done: no findings" });
   const s = await stop("cx-rev", 0); await onCall("reviewer-1");
+  await idleAll();
   await leadDo({ action: "brief" });
   const idle = await leadStop(4000, 1500);
   assert.ok(idle.result && !idle.result.out, "nothing out → no renewal");
@@ -588,4 +599,57 @@ test("Nov 17: agents that run out of usage show up as needing you, through the r
   const stats = await (await fetch(`${URL}/api/stats`)).json();
   assert.ok(stats.days[0].nudge_kinds.continue >= 2, "your two “continue”s are counted as stepping in");
   await drain("cx-exp"); await as(null, "inbox", {});
+});
+
+test("Nov 21 job 179: an agent's “still running” update doesn't end the lead's interest — its “job is done” 80 s later reaches the lead", async () => {
+  await setupLead(); await idleAll();
+  await freshLeadTurn("have explorer watch job 179");
+  await leadDo({ action: "send", team: "Evals", to: "explorer-1", body: "Job 179 is running; tell the user when it finishes and how it went." });
+  const l1 = await leadStop(300);
+  assert.equal(l1.result, null, "the lead waits on explorer-1");
+  await prompt("cx-exp", "(woken)"); await toolUse("cx-exp"); await drain("cx-exp");
+  await as("cx-exp", "send", { to: "human", body: "Status on job 179: still running; I'm waiting on completion." });
+  const s1 = await stop("cx-exp", 300);
+  const first = await l1.pending;
+  assert.match(reason(first)!, /still running/, "the lead hears the interim");
+  // 17:56:52 — explorer-1 is still going (its turn continues) and reports the result
+  await as("cx-exp", "send", { to: "human", body: "Job 179 is done and matches expectations.", kind: "answer" });
+  const l2 = await leadStop(3000);
+  assert.match(reason(l2.result)!, /explorer-1 \(team Evals\) told the user:[\s\S]*Job 179 is done/, "…and the result, without the user relaying it");
+  await post("/api/wake", { to: "explorer-1", reason: "cleanup" }); await s1.pending; await drain("cx-exp");
+});
+
+test("Nov 22 17:29: work the lead never handed out (a teammate's handoff) still reaches the lead when the agent tells the user", async () => {
+  await setupLead(); await idleAll();
+  await freshLeadTurn("what's everyone up to");
+  // planner-1 handed explorer-1 a comparison; explorer-1 is mid-turn on it, so the lead stays on call
+  await prompt("cx-exp", "(woken by planner-1)"); await toolUse("cx-exp");
+  const l = await leadStop(300);
+  assert.equal(l.result, null, "the lead stays on call while an agent is working");
+  await as("cx-exp", "send", { to: "human", body: "Job 179 vs 178: the buyer contacted c, a, b and paid c ($16).", kind: "answer" });
+  const r = await Promise.race([l.pending, sleep(3000).then(() => null)]);
+  assert.match(reason(r)!, /News from your agents[\s\S]*explorer-1[\s\S]*paid c \(\$16\)/, "the lead is woken with it");
+  const s = await stop("cx-exp", 300); await post("/api/wake", { to: "explorer-1", reason: "cleanup" }); await s.pending; await drain("cx-exp");
+});
+
+test("Nov 22 18:30: when you talk to the lead, it already has what agents told you (content, not a count)", async () => {
+  await setupLead(); await idleAll();
+  await leadDo({ action: "brief" });
+  // the lead isn't listening (its turn ended, or you freed it to type)
+  const l = await leadStop(300);
+  if (!l.result) { await post("/api/lead/release", { id: LEAD }); await l.pending; }
+  await as("cx-rev", "send", { to: "human", body: "Review of #27: one P1, the buyer's timeout has no wake.", kind: "answer" });
+  await sleep(400);
+  const n = await hook("codex", "UserPromptSubmit", { session_id: "cx-lead", prompt: "what happened?" });
+  assert.match(JSON.parse(n.out).hookSpecificOutput.additionalContext, /reviewer-1 \(team Evals\) told the user:[\s\S]*buyer's timeout has no wake/);
+});
+
+test("the things you actually typed to keep agents moving (Nov 20–22) are counted as nudges", async () => {
+  const { nudgeKind } = await import("../src/limits.ts");
+  for (const t of ["share this with my lead", "share your findings with my lead", "yeah researcher 1 finished. can you explain why it turned out the way it did??",
+    "did the portal do its task", "check if the agents are done?", "are u waiting for anyone? if not please explain what just happened, i just got left out",
+    "share ur findings when youre done", "i think you have a new task.", "check ur gang inbox"])
+    assert.ok(nudgeKind(t), t);
+  for (const t of ["ok so what from now", "how would they review it without a pr?", "Yes, design #26", "you can just use luna"])
+    assert.equal(nudgeKind(t), null, t);
 });

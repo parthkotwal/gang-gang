@@ -48,7 +48,10 @@ export class Core {
   leadWaiters = new Map<string, (text: string | null) => void>(); // lead session_id -> Stop-hook long-poll
   /** Things wrong with gang's hookup to the apps (see health.ts), keyed so each shows once. */
   issues = new Map<string, { key: string; text: string; fix?: string; since: number; agent?: string }>();
-  leadNoticedAt = new Map<string, number>(); // lead id -> when it last got a notice (approvals are live state)
+  leadNoticedAt = new Map<string, number>();
+  /** Reports to the user are batched for this long before waking the lead (several often arrive together). */
+  leadBatchMs = 20_000;
+  private leadBatch: ReturnType<typeof setTimeout> | null = null; // lead id -> when it last got a notice (approvals are live state)
   /** Set while the lead acts on the user's behalf: everything recorded meanwhile is labeled "via <lead>". */
   via: string | null = null;
   notify: (title: string, body: string) => void;
@@ -273,7 +276,9 @@ export class Core {
       this.notify(`gang: ${from} → you`, body.slice(0, 180));
       // an agent still working on something the lead handed it reports back once, when its turn ends (with all of it)
       const busyOnLead = this.db.prepare("SELECT 1 FROM followups WHERE team=? AND agent=? AND ready_at IS NULL AND engaged=1").get(team, from);
-      if (!busyOnLead) this.pokeLead(`${from} sent the user a ${kind === "msg" ? "message" : kind} in team ${team}: "${oneLine(body, 140)}"`);
+      // anything else an agent tells the user, the lead hears too (it's the user's assistant): work it didn't hand
+      // out, or more news after an agent already reported back once
+      if (!busyOnLead && from !== HUB && from !== HUMAN) this.reportToLead(team, from, kind, body, id);
     }
     const actKind = kind === "finding" ? "finding" : kind === "decision" || kind === "task" ? null : "message";
     if (actKind) this.activity(team, actKind, from, to, body, id);
@@ -827,16 +832,20 @@ export class Core {
     this.db.prepare("UPDATE leads SET noticed_message=?, noticed_activity=? WHERE id=?").run(maxM, maxA, l.id);
     this.leadNoticedAt.set(l.id, now());
     const parts = [];
-    if (back.length) parts.push(`${[...new Set(back.map((b) => b.agent))].join(", ")} finished what you asked (see "follow_ups" in brief)`);
-    if (fresh.length) parts.push(`${fresh.length} new for the user (${[...new Set(fresh.map((m) => `${m.from_agent}${m.kind !== "msg" ? ` ${m.kind}` : ""}`))].slice(0, 4).join(", ")})`);
+    // what came back goes in whole, so the lead knows without having to look (and the user never has to relay it)
+    const results = back.length ? this.followupText(l.id) : null;
+    const covered = new Set((this.db.prepare("SELECT msg_id FROM followups WHERE lead_id=? AND ask='(report)'").all(l.id) as any[]).map((r) => r.msg_id));
+    const loose = fresh.filter((m) => !covered.has(m.id) && m.from_agent !== HUB);
+    if (loose.length) parts.push(`new for the user:\n${loose.slice(-6).map((m) => `- ${m.from_agent}${m.kind !== "msg" ? ` (${m.kind})` : ""}: ${oneLine(m.body, 300)}`).join("\n")}`);
     if (approvals.length) parts.push(`${approvals.length} approval(s) waiting (${approvals.map((a) => a.agent).join(", ")})`);
     if (otherNew > 0) parts.push(`${otherNew} team event(s) since your last brief`);
-    return `[gang] Since your last look: ${parts.join("; ")}. Use the gang \`lead\` tool (action "brief") if it's relevant to what the user is asking.`;
+    const head = parts.length ? `[gang] Since your last look: ${parts.join("; ")}. Use the gang \`lead\` tool (action "brief") if it's relevant to what the user is asking.` : "";
+    return [results, head].filter(Boolean).join("\n\n") || null;
   }
   /** Wake the lead (only if the user turned that on) when something needs the user. */
   pokeLead(text: string) {
     const l = this.activeLead();
-    if (!l?.session_id || !(l.wake_on_needs || this.openFollowups(l.id).length)) return;
+    if (!l?.session_id || !(l.wake_on_needs || this.openFollowups(l.id).length || this.agentsBusy().length)) return;
     const w = this.leadWaiters.get(l.session_id);
     if (!w) return;
     this.leadWaiters.delete(l.session_id);
@@ -937,6 +946,22 @@ export class Core {
     this.deliverToLead();
     return nudge;
   }
+  /** An agent told the user something outside a lead hand-off: queue it for the lead. */
+  reportToLead(team: string, agent: string, kind: string, body: string, msgId: number) {
+    const l = this.activeLead();
+    if (!l) return;
+    const t = now();
+    this.db.prepare(`INSERT INTO followups (lead_id, team, agent, ask, msg_id, created, touched, engaged, ready_at, result)
+      VALUES (?,?,?,'(report)',?,?,?,1,?,?)`).run(l.id, team, agent, msgId, t, t, t,
+      `- to the user${kind !== "msg" ? ` (${kind})` : ""}: ${oneLine(body, 700)}`);
+    if (this.leadBatch) return;
+    this.leadBatch = setTimeout(() => { this.leadBatch = null; this.deliverToLead(); }, this.leadBatchMs);
+    this.leadBatch.unref?.();
+  }
+  /** Is any agent mid-turn right now? (The lead stays on call while work is going on, to hear what comes of it.) */
+  agentsBusy(): string[] {
+    return (this.db.prepare("SELECT name FROM agents WHERE status='working' AND last_seen > ?").all(now() - 30 * 60_000) as any[]).map((r) => r.name);
+  }
   /** If the lead is parked waiting, hand it whatever results are ready. */
   deliverToLead() {
     const l = this.activeLead();
@@ -992,7 +1017,8 @@ export class Core {
 
   // ---------- how often the user steps in ----------
   recordPrompt(team: string, agent: string, text: string) {
-    if (!text.trim() || text.includes("[gang]")) return;
+    // Claude's own background-task notices arrive as prompts too; they aren't the user
+    if (!text.trim() || text.includes("[gang]") || text.trimStart().startsWith("<task-notification>")) return;
     this.db.prepare("INSERT INTO prompts (team, agent, ts, nudge, text) VALUES (?,?,?,?,?)").run(team, agent, now(), nudgeKind(text), text.slice(0, 300));
   }
   /** Per day: what the user typed (and how much of it was nudging), and how wakes and lead hand-offs went. */
@@ -1029,11 +1055,13 @@ export class Core {
     const still = this.openFollowups(leadId).map((f) => f.agent);
     const parts = fs.map((f) => {
       const t = f.task_id ? this.task(f.task_id) : undefined;
+      if (f.ask === "(report)") return `${f.agent} (team ${this.team(f.team)?.name ?? f.team}) told the user:\n${f.result}`;
       const head = f.ask.startsWith("(update") ? `${f.agent} sent an update (not finished yet)`
         : t ? `${f.agent} reported back on task #${t.id} “${t.title}” (now ${t.status.replace("_", " ")})` : `${f.agent} reported back`;
       return `${head} (team ${this.team(f.team)?.name ?? f.team}) on what you asked: "${oneLine(f.ask, 160)}". It produced:\n${f.result}`;
     });
-    return `[gang] Follow-up on work you delegated (via the gang hub):\n${parts.join("\n\n")}\n` +
+    const head = fs.every((f) => f.ask === "(report)") ? "News from your agents" : "Follow-up on work you delegated";
+    return `[gang] ${head} (via the gang hub):\n${parts.join("\n\n")}\n` +
       (still.length ? `Still waiting on: ${[...new Set(still)].join(", ")}.\n` : "") +
       `Decide the next step toward what the user wants from this chat. Do routine coordination yourself (a next instruction, ` +
       `a task, answering a teammate's question the user already settled), then tell the user in a few lines what came back and ` +
@@ -1073,7 +1101,7 @@ export class Core {
     const ready = this.followupText(l.id);
     if (ready) return Promise.resolve(ready);
     // stays on call only if the user turned that on, or while it waits on work it handed out
-    if (!l.wake_on_needs && !this.openFollowups(l.id).length) return Promise.resolve(null);
+    if (!l.wake_on_needs && !this.openFollowups(l.id).length && !this.agentsBusy().length) return Promise.resolve(null);
     const prev = this.leadWaiters.get(sid);
     if (prev) { this.leadWaiters.delete(sid); prev(null); }
     return new Promise((resolve) => {
@@ -1084,7 +1112,7 @@ export class Core {
       const timer = setTimeout(() => {
         if (this.leadWaiters.get(sid) === finish) this.leadWaiters.delete(sid);
         const cur = this.leadBySession(sid);
-        const out = cur ? [...new Set(this.openFollowups(cur.id).map((f: any) => f.agent))] : [];
+        const out = cur ? [...new Set([...this.openFollowups(cur.id).map((f: any) => f.agent), ...this.agentsBusy()])] : [];
         if (renewable && cur?.status === "approved" && (out.length || cur.wake_on_needs))
           return finish(`[gang] Automatic on-call renewal${out.length ? `: still waiting on ${out.join(", ")}` : ""}. Do no work and call no tools; ` +
             `reply with just "waiting" and end your turn.`);

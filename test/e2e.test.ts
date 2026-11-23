@@ -191,7 +191,7 @@ test("lead: register → approve → brief → act as the user, through real MCP
 
   await callTool(codex, "send", { to: "human", body: "which seed range for the sweep?", kind: "question" }, "codex-sess");
   const notice = await hook("claude", "UserPromptSubmit", { session_id: "lead-sess", prompt: "anything need me?" });
-  assert.match(JSON.parse(notice.out).hookSpecificOutput.additionalContext, /new for the user \(impl question\)/);
+  assert.match(JSON.parse(notice.out).hookSpecificOutput.additionalContext, /told the user[\s\S]*\(question\): which seed range/);
   const brief = await callTool(leadClient, "lead", { action: "brief" });
   assert.ok(brief.needs_user.messages.some((m: string) => /seed range/.test(m)));
   const qid = Number(brief.needs_user.messages.find((m: string) => /seed range/.test(m)).match(/^#(\d+)/)[1]);

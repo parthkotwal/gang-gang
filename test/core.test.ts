@@ -271,6 +271,7 @@ test("guardrails: max running jobs", () => {
 const { leadAction } = await import("../src/lead.ts");
 function leadSetup() {
   const ctx = setup();
+  ctx.core.leadBatchMs = 0;
   const jobs = new Jobs(ctx.core);
   const l = ctx.core.registerLead({ name: "lead", runtime: "claude", cwd: "/", session_id: "s-lead" });
   const deps = { inspectAgent: () => ({ events: [] }), joinPrompt: (p: any) => `join ${p.team} as ${p.name}` };
@@ -336,13 +337,13 @@ test("lead: notice on the user's turn; optional wake when something needs the us
   core.approveLead(l.id);
   core.send(T, "impl", "human", "done with the loader fix");
   const r = core.hookEvent("claude", "UserPromptSubmit", { session_id: "s-lead", prompt: "what's up?" });
-  assert.match(r.context!, /1 new for the user \(impl\)/);
+  assert.match(r.context!, /impl \(team Bench\) told the user:[\s\S]*done with the loader fix/, "the content itself, not a count");
   assert.equal(core.hookEvent("claude", "UserPromptSubmit", { session_id: "s-lead", prompt: "and now?" }).context ?? null, null);
   assert.equal(await core.leadStopWait("s-lead", 1000, never), null, "wake is off by default");
   core.setLeadWake(l.id, true);
   const w = core.leadStopWait("s-lead", 5000, never);
   core.send(T, "planner", "human", "need a decision on seeds", "question");
-  assert.match((await w)!, /planner sent the user a question/);
+  assert.match((await w)!, /planner \(team Bench\) told the user:[\s\S]*\(question\): need a decision on seeds/);
 });
 
 test("lead: unapproved or non-lead callers are refused by the server rpc", async () => {

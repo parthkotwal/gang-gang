@@ -73,8 +73,12 @@ export function nudgeKind(text: string): string | null {
   const t = text.trim();
   if (t.length > 160 || t.startsWith("[gang]")) return null;
   if (/^(please\s+)?(continue|carry on|keep going|go on|resume|go ahead)\b[.!]?$/i.test(t)) return "continue";
-  if (/check (your |the )?(gang )?inbox/i.test(t)) return "inbox";
+  if (/check (your |ur |the )?(gang )?inbox/i.test(t)) return "inbox";
   if (/\b(are|is) (you|it|they|he|she)( all)? (done|finished|still working)\b|\bdid (you|it|they) finish\b|what'?s the status|any updates?\b|what('s| is) going on/i.test(t)) return "status";
   if (/\b(i think|looks like|seems like)\b.{0,40}\b(done|finished|is done|are done|finished up)\b/i.test(t)) return "relay";
+  if (/\bshare (this|that|it|your|ur|the)\b.{0,30}\b(with|to) (my |the )?lead\b/i.test(t)) return "relay";
+  if (/\b(researcher|planner|impl|reviewer|explorer|portal|they|he|she)[- ]?\d*\b.{0,15}\b(finished|is done|are done)\b/i.test(t)) return "relay";
+  if (/\b(check if|are|is) (the )?(agents?|they|everyone)\b.{0,15}\b(done|finished)\b|\bdid (the )?\w+(-\d)? do (its|their|the) (task|job)\b|\bare (you|u) waiting (for|on) anyone\b|\bshare (your|ur) findings\b/i.test(t)) return "status";
+  if (/\b(you|u) have a new task\b/i.test(t)) return "inbox";
   return null;
 }
