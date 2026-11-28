@@ -760,16 +760,30 @@ export class Core {
     if (!sid) return undefined;
     return this.db.prepare("SELECT * FROM leads WHERE session_id=? AND status != 'revoked' ORDER BY (status='approved') DESC, created DESC LIMIT 1").get(sid) as Lead | undefined;
   }
-  /** A session asks to be the user's lead. Stays pending until the user approves it (dashboard / CLI). */
-  registerLead(p: { name: string; runtime: string; cwd: string; session_id?: string | null }): Lead {
+  /** One-time codes baked into the lead prompt the user copies: a session that presents one is approved right away,
+   * since only the user (from the dashboard or `gang lead prompt`) hands them out. */
+  leadCodes = new Map<string, number>(); // code -> expires at
+  newLeadCode(): string {
+    const t = now();
+    for (const [c, exp] of this.leadCodes) if (exp < t) this.leadCodes.delete(c);
+    const code = randomUUID().slice(0, 8);
+    this.leadCodes.set(code, t + 24 * 3600_000);
+    return code;
+  }
+  /** A session asks to be the user's lead. With a valid setup code it's approved at once; otherwise it waits for the user. */
+  registerLead(p: { name: string; runtime: string; cwd: string; session_id?: string | null; code?: string | null }): Lead {
+    const valid = !!p.code && (this.leadCodes.get(p.code) ?? 0) > now();
+    if (valid) this.leadCodes.delete(p.code!);
     const existing = this.leadBySession(p.session_id);
     if (existing) {
       this.db.prepare("UPDATE leads SET name=?, last_seen=? WHERE id=?").run(p.name, now(), existing.id);
+      if (valid && existing.status === "pending") this.approveLead(existing.id);
       return this.lead(existing.id)!;
     }
     const id = randomUUID();
     this.db.prepare(`INSERT INTO leads (id, name, runtime, session_id, cwd, status, created, last_seen) VALUES (?,?,?,?,?,'pending',?,?)`)
       .run(id, p.name, p.runtime, p.session_id ?? null, p.cwd, now(), now());
+    if (valid) return this.approveLead(id);
     this.notify("gang: a session wants to be your lead", `${p.name} (${p.runtime}) — approve it in the dashboard or with \`gang lead approve\``);
     return this.lead(id)!;
   }

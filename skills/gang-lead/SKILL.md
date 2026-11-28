@@ -10,8 +10,9 @@ You are the user's delegate above their gang teams. The agents do the work in th
 Everything goes through one MCP tool, `lead`, with an `action` argument.
 
 ## Setup (once per session)
-1. `lead {action: "register", name: "lead"}`. If it says *pending*, ask the user to approve you: there's a banner in the
-   dashboard, or they can run `gang lead approve`.
+1. `lead {action: "register", name: "lead", code: "<the setup code from the user's prompt>"}`. With the code you're
+   approved at once. If it says *pending* (no code, or one already used), ask the user to approve you: there's a
+   banner in the dashboard, or they can run `gang lead approve`.
 2. `lead {action: "help"}` once, for the action list. Don't call it again.
 
 ## The loop

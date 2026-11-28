@@ -8,6 +8,7 @@ import type { Core } from "./core.ts";
 import { tailFile } from "./jobs.ts";
 import { now } from "./db.ts";
 import { CLAUDE_ON_CALL_S } from "./install.ts";
+import { untrustedCodexHooks } from "./doctor.ts";
 
 export type Issue = { key: string; text: string; fix?: string; since: number; agent?: string };
 
@@ -46,6 +47,9 @@ export function checkHealth(core: Core): Issue[] {
     const stop = hooksFor(cfg, "Stop")[0];
     if (!cfg || !stop) add("cfg:codex-stop", "Gang's Codex Stop hook is missing, so Codex agents can't stay on call.", reinstall);
     if (cfg && !hooksFor(cfg, "UserPromptSubmit").length) add("cfg:codex-hooks", "Gang's Codex hooks are incomplete (no UserPromptSubmit).", reinstall);
+    const untrusted = cfg ? untrustedCodexHooks(codexHome) : null;
+    if (untrusted?.length) add("cfg:codex-untrusted", `Codex hasn't been told to trust gang's ${untrusted.join(", ")} hook${untrusted.length > 1 ? "s" : ""}, so it skips them and Codex agents can't be woken or followed.`,
+      "In Codex, open Settings → Hooks and trust the gang hooks.");
   }
   // Codex's log: the only place a message typed into an on-call chat shows up (see watchCodexSteers)
   const logs = process.env.GANG_CODEX_LOGS ?? join(codexHome, "logs_2.sqlite");

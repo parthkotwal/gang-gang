@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { BACKUP_DIR, CLI_PATH, REPO_DIR } from "./paths.ts";
+import { apps } from "./doctor.ts";
 import { lstatSync, readlinkSync, symlinkSync } from "node:fs";
 
 const CLAUDE_SETTINGS = join(homedir(), ".claude", "settings.json");
@@ -38,8 +39,11 @@ function mergeHooks(existing: any, ours: Record<string, any[]>) {
 const readJson = (p: string) => (existsSync(p) ? JSON.parse(readFileSync(p, "utf8")) : {});
 const writeJson = (p: string, d: unknown) => writeFileSync(p, JSON.stringify(d, null, 2) + "\n");
 
+const has = (p: string) => { try { return readFileSync(p, "utf8").includes(CLI_PATH); } catch { return false; } };
+/** Installed for every app on this Mac that gang can hook into. */
 export function isInstalled() {
-  try { return readFileSync(CLAUDE_SETTINGS, "utf8").includes(CLI_PATH) && readFileSync(CODEX_CONFIG, "utf8").includes(CLI_PATH); } catch { return false; }
+  const a = apps();
+  return (a.claude || a.codex) && (!a.claude || has(CLAUDE_SETTINGS)) && (!a.codex || has(CODEX_CONFIG));
 }
 
 /** How long a Claude agent stays wakeable after a turn. Claude Code kills hooks after 10 min unless told otherwise. */
@@ -60,9 +64,18 @@ export function claudeHooks() {
   };
 }
 
-export function install() {
+/** Hook into the apps present on this Mac (see doctor.ts apps()). Returns the backup folder and what was set up. */
+export function install(only = apps()) {
   const dir = backup();
+  if (only.claude) installClaude();
+  if (only.codex) installCodex();
+  linkSkills();
+  return { dir, claude: only.claude, codex: only.codex };
+}
+
+function installClaude() {
   // Claude Code (CLI + desktop share ~/.claude/settings.json)
+  mkdirSync(join(CLAUDE_SETTINGS, ".."), { recursive: true });
   const cs = readJson(CLAUDE_SETTINGS);
   cs.hooks = mergeHooks(cs.hooks, claudeHooks());
   writeJson(CLAUDE_SETTINGS, cs);
@@ -70,8 +83,11 @@ export function install() {
     execFileSync("claude", ["mcp", "remove", "-s", "user", "gang"], { stdio: "ignore" });
   } catch {}
   execFileSync("claude", ["mcp", "add", "-s", "user", "gang", "--", node, "--no-warnings", CLI_PATH, "mcp"], { stdio: "ignore" });
+}
 
+function installCodex() {
   // Codex (CLI + desktop share ~/.codex)
+  mkdirSync(join(CODEX_HOOKS, ".."), { recursive: true });
   const ch = readJson(CODEX_HOOKS);
   const x = (event: string, timeout: number, extra: object = {}) => [{ hooks: [{ type: "command", command: hookCmd("codex", event), timeout, ...extra }] }];
   ch.hooks = mergeHooks(ch.hooks, {
@@ -88,8 +104,6 @@ export function install() {
   toml = toml.replace(/\s*$/, "\n") + `\n# ${MARK} hub (managed by \`gang init\`)\n[mcp_servers.gang]\ncommand = ${JSON.stringify(node)}\n` +
     `args = ${JSON.stringify(["--no-warnings", CLI_PATH, "mcp"])}\n`;
   writeFileSync(CODEX_CONFIG, toml);
-  linkSkills();
-  return dir;
 }
 
 /** Link the gang-lead skill into Claude's and Codex's user skill folders (only our own links are ever touched). */
@@ -97,6 +111,7 @@ const SKILL_SRC = join(REPO_DIR, "skills", "gang-lead");
 const SKILL_LINKS = [join(homedir(), ".claude", "skills", "gang-lead"), join(homedir(), ".codex", "skills", "gang-lead")];
 function linkSkills() {
   for (const link of SKILL_LINKS) {
+    if (!existsSync(join(link, "..", ".."))) continue; // that app isn't set up here
     try {
       // replace only our own link (or a dangling one, e.g. from a moved checkout); leave anything else alone
       if (!lstatSync(link).isSymbolicLink()) continue;

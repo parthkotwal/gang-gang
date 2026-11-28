@@ -97,7 +97,7 @@ export function createHub(opts: { dbPath?: string; notify?: (t: string, b: strin
       if (args.action === "register") {
         if (ctx.name || core.agentBySession(ctx.session_id))
           throw new Error("This session is a gang team agent, so it can't also be the user's lead. The lead must be a separate chat.");
-        const l = core.registerLead({ name: args.name || "lead", runtime: ctx.runtime ?? "unknown", cwd: ctx.cwd ?? "/", session_id: ctx.session_id });
+        const l = core.registerLead({ name: args.name || "lead", runtime: ctx.runtime ?? "unknown", cwd: ctx.cwd ?? "/", session_id: ctx.session_id, code: args.code });
         return { lead_id: l.id, status: l.status, note: l.status === "approved" ? "You're the user's approved lead. Call action \"help\" once, then \"brief\"."
           : "Pending: ask the user to approve you in the gang dashboard (or run `gang lead approve`). Then call action \"help\"." };
       }
@@ -255,7 +255,7 @@ export function createHub(opts: { dbPath?: string; notify?: (t: string, b: strin
           case "/api/defaults": return send(res, 200, DEFAULT_SETTINGS);
           case "/api/health": return send(res, 200, { issues: q.refresh ? refreshHealth(core, false) : [...core.issues.values()] });
           case "/api/stats": return send(res, 200, { days: core.stepInStats(Number(q.days ?? 7)), recent_nudges: core.recentNudges(15) });
-          case "/api/lead-prompt": return send(res, 200, { prompt: leadJoinPrompt(q.name || "lead") });
+          case "/api/lead-prompt": return send(res, 200, { prompt: leadJoinPrompt(q.name || "lead", core.newLeadCode()) });
         }
       }
       if (req.method === "POST" && url.pathname.startsWith("/api/")) {

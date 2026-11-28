@@ -1,4 +1,11 @@
 #!/bin/sh
 # gang CLI wrapper (runs the TypeScript entry directly with Node >= 24); symlink-safe
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
+if ! command -v node >/dev/null 2>&1; then
+  echo "gang needs Node 24 or newer, and \`node\` isn't on your PATH. Install it (e.g. \`brew install node\`) and try again." >&2; exit 1
+fi
+MAJOR="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null)"
+if [ "${MAJOR:-0}" -lt 24 ]; then
+  echo "gang needs Node 24 or newer; this is Node $(node -v). Upgrade it (e.g. \`brew upgrade node\`) and try again." >&2; exit 1
+fi
 exec node --no-warnings "$(dirname "$SELF")/../src/cli.ts" "$@"

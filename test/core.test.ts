@@ -294,6 +294,22 @@ test("lead: pending until approved; one approved lead at a time; re-register kee
   assert.equal(core.lead(l2.id)!.status, "revoked");
 });
 
+test("lead: the setup code in the copied prompt approves at once, works once, and a made-up code doesn't", async () => {
+  const { core } = leadSetup();
+  const { leadJoinPrompt } = await import("../src/lead.ts");
+  const code = core.newLeadCode();
+  assert.match(leadJoinPrompt("lead", code), new RegExp(`code "${code}"`));
+  const a = core.registerLead({ name: "lead", runtime: "claude", cwd: "/", code });
+  assert.equal(a.status, "approved");
+  assert.equal(core.activeLead()!.id, a.id);
+  assert.equal(core.registerLead({ name: "x", runtime: "codex", cwd: "/", session_id: "s-x", code }).status, "pending"); // used up
+  assert.equal(core.registerLead({ name: "y", runtime: "codex", cwd: "/", session_id: "s-y", code: "deadbeef" }).status, "pending");
+  assert.equal(core.activeLead()!.id, a.id);
+  // a chat that registered without the code can still pick it up by registering again with a fresh one
+  const c2 = core.newLeadCode();
+  assert.equal(core.registerLead({ name: "y", runtime: "codex", cwd: "/", session_id: "s-y", code: c2 }).status, "approved");
+});
+
 test("lead: acts as the user, labeled via lead; agents see the label; budget not reset by lead", async () => {
   const { core, T, l, run } = leadSetup();
   core.approveLead(l.id);

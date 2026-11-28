@@ -45,7 +45,12 @@ Delivery and waking:
   this, the chat sat at "Thinking" until you stopped it and sent again.
 
 ## Start
-Requires Node ≥ 24 (TypeScript runs directly; no build step).
+**New here? Read [docs/GUIDE.md](docs/GUIDE.md)**: requirements, install, what the hooks do, your first team and
+lead, and when you need to step in.
+
+Requirements: macOS, Node 24 or newer (TypeScript runs directly; no build step), and Claude Code (with its `claude`
+command) and/or Codex. `gang init` checks these before changing anything, and `gang doctor` checks the whole setup
+any time.
 
 ```bash
 npm install
@@ -61,7 +66,8 @@ npm install
 
 Afterwards, run `gang up` in any project folder to start a team there.
 
-- **Codex:** Settings → Hooks → trust the gang hooks. Do this again whenever gang adds hooks.
+- **Codex:** Settings → Hooks → trust the gang hooks. Do this again whenever gang adds hooks. Codex skips untrusted
+  hooks silently; `gang doctor` and the Health tab tell you if any are untrusted.
 - Sessions opened **before** gang was installed need reopening to get the gang tools.
 - `gang autostart off` turns off the login item, and `gang uninstall` removes everything (the DB is kept).
 
@@ -69,8 +75,9 @@ Afterwards, run `gang up` in any project folder to start a team there.
 Your **lead** is your own assistant chat (Claude or Codex, any folder) that sits above every team. Ask it "anything need
 me?" or "tell impl-1 to rerun with 8192" and it handles it, with no copying between the dashboard and the chat.
 - **Set up:** run `gang lead prompt` (or click "☆ Set up your lead" in the dashboard) and paste the prompt into that chat.
-  It asks to become your lead, and you approve it from the purple banner or with `gang lead approve`. Only one lead is
-  active at a time; `gang lead revoke` removes it.
+  The prompt carries a one-time setup code, so the chat is your lead as soon as it reads it. A chat that registers
+  without a code (an old prompt, or one used twice) waits for you to approve it from the purple banner or with
+  `gang lead approve`. Only one lead is active at a time; `gang lead revoke` removes it.
 - **One `lead` tool:** it has the same powers as you in the dashboard (read everything; message, wake, tasks, decisions,
   pause, settings, jobs, join prompts). Responses are compact: `brief` returns only what changed since the last brief,
   plus anything waiting on you. The `gang-lead` skill (linked into `~/.claude/skills` and `~/.codex/skills`) teaches it
@@ -103,7 +110,7 @@ prompt for you.
 | Ping-pong: two agents waking each other this many times each in 30 min holds the pair and alerts you | 3 |
 | Messages an agent can send per 10 min | 40 |
 | Running jobs per team; maximum job runtime | 4; off |
-| Hours a Codex agent stays on call after its last real turn | 8 |
+| Hours a Codex agent stays on call after its last real turn | 24 |
 | **Pause** (header button or `gang pause`) and **quiet hours** | off |
 
 While paused or in quiet hours, agents finish their current turn but don't go on call, and teammates' wakes become plain
@@ -149,7 +156,9 @@ The CLI mirrors this: `gang new <team> [folders…]`, `gang teams`, `gang join <
 `gang ls`, `gang send`, `gang wake`, `gang inbox`, `gang run --as <agent> -- <cmd>`, `gang jobs`. Run `gang` for help.
 
 ## Uninstall
-`gang uninstall` removes the hooks and MCP entries. Backups are in `~/.gang/backups/`, and the hub DB stays in `~/.gang/gang.db`.
+`gang uninstall` removes gang's hooks, MCP entries, skill links, login item and PATH link, and leaves your own settings
+as they were (`test/install.test.ts` checks this against a throwaway home folder). Backups are in `~/.gang/backups/`,
+and the hub DB stays in `~/.gang/gang.db`.
 
 ## Layout
 - `src/core.ts`: hub logic (teams, agents, messages, wakes, tasks, decisions, claims, hooks)
@@ -163,6 +172,7 @@ The CLI mirrors this: `gang new <team> [folders…]`, `gang teams`, `gang join <
 - `src/hook.ts`: hook shim
 - `src/transcripts.ts`: transcript normalizer
 - `src/install.ts`: `gang init` / `gang uninstall`
+- `src/doctor.ts`: requirement checks, Codex hook trust, `gang doctor`
 - `web/index.html`: dashboard
 - `docs/`: research, design, spike and live-test results
 

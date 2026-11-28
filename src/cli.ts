@@ -9,6 +9,7 @@ const HELP = `GANG GANG! — a cross-agent hub for your Claude Code and Codex se
   gang init [--no-autostart] install hooks + MCP into ~/.claude and ~/.codex (backs up first),
                              start the hub at login, and put \`gang\` on your PATH
   gang uninstall             remove them again
+  gang doctor                check this Mac's setup: requirements, hooks, Codex hook trust, hub, lead
   gang open                  open the dashboard (create teams, onboard agents, watch everything)
   gang new <team> [folder…]  create a team for one or more folders (default: this folder)
   gang teams                 list teams and their folders
@@ -23,7 +24,7 @@ const HELP = `GANG GANG! — a cross-agent hub for your Claude Code and Codex se
                              run a long job tracked by the hub (owner gets woken on finish)
   gang jobs | logs <id> | kill <id>
   gang lead                  show your lead agent (and any pending request to become it)
-  gang lead prompt           print + copy the prompt that makes a chat session your lead
+  gang lead prompt           print + copy the prompt that makes a chat your lead (one paste, no approval step)
   gang lead approve [id]     approve a pending lead (id needed if several are waiting)
   gang lead revoke           remove your lead (and reject pending requests)
   gang pause | resume        stop/allow agent-initiated wakes for this folder's team
@@ -76,28 +77,44 @@ async function main(): Promise<number> {
   }
   /** Give launchd's copy of the hub a moment to come up so we don't race it with a second one. */
   async function waitHealthy() { for (let i = 0; i < 50 && !(await client.healthy()); i++) await new Promise((r) => setTimeout(r, 100)); }
-  async function doInit(autostart: boolean) {
+  /** Stop before touching anything if this Mac is missing something gang needs; print what to do. */
+  async function preflight(): Promise<boolean> {
+    const { requirements, fmtChecks } = await import("./doctor.ts");
+    const { node } = await import("./install.ts");
+    const checks = requirements(node);
+    const bad = checks.filter((c) => c.level !== "ok");
+    if (bad.length) console.log(`Checking this Mac:\n${fmtChecks(checks)}\n`);
+    if (checks.some((c) => c.level === "fail")) { console.log("Nothing was changed. Fix the ✗ items above and run this again."); return false; }
+    return true;
+  }
+  async function doInit(autostart: boolean): Promise<boolean> {
+    if (!(await preflight())) return false;
     const { install, node } = await import("./install.ts");
     const a = await import("./autostart.ts");
-    const dir = install();
-    console.log(`Installed gang hooks + MCP for Claude Code and Codex (backup: ${dir}).`);
+    const r = install();
+    const names = [r.claude && "Claude Code", r.codex && "Codex"].filter(Boolean).join(" and ");
+    console.log(`Installed gang's hooks and tools for ${names}. Your previous settings are backed up in ${r.dir}.`);
     const link = a.linkCli();
     if (link) console.log(`• \`gang\` is on your PATH (${link}).`);
     if (autostart) { await stopHub(); a.enableAutostart(node); await waitHealthy(); console.log(`• The hub starts at login and restarts if it crashes (\`gang autostart off\` to disable).`); }
     await client.ensureDaemon();
-    console.log(`• Codex: Settings → Hooks → trust the gang hooks (once, and again after gang adds hooks).`);
-    console.log(`• Sessions opened before now need reopening to get the gang tools.`);
+    const untrusted = r.codex ? (await import("./doctor.ts")).untrustedCodexHooks() ?? [] : [];
+    console.log(`\n${untrusted.length ? "Two things" : "One thing"} only you can do:`);
+    if (untrusted.length) console.log(`  1. Codex: open Settings → Hooks and trust the gang hooks (${untrusted.join(", ")}). Codex silently skips hooks you\n     haven't trusted, and without them Codex agents can't be woken. \`gang doctor\` checks this.`);
+    console.log(`  ${untrusted.length ? 2 : 1}. Reopen any Claude or Codex chat that was already open, so it loads gang's tools.`);
+    console.log(`\nNew to gang? The walkthrough is docs/GUIDE.md.`);
+    return true;
   }
   const stateFor = async () => { const t = await findTeam(); return client.getJson(`${HUB_URL}/api/state?team=${encodeURIComponent(t.id)}`); };
 
   switch (cmd) {
     case "init": {
-      await doInit(!bool("--no-autostart"));
+      if (!(await doInit(!bool("--no-autostart")))) return 1;
       console.log(`Dashboard: ${HUB_URL}  (gang open)`);
       return 0;
     }
     case "up": {
-      if (!(await import("./install.ts")).isInstalled()) await doInit(true);
+      if (!(await import("./install.ts")).isInstalled() && !(await doInit(true))) return 1;
       await client.ensureDaemon();
       let t = await findTeam(false).catch(() => undefined);
       if (!t) {
@@ -130,7 +147,7 @@ async function main(): Promise<number> {
       if (sub === "prompt") {
         const r = await client.getJson(`${HUB_URL}/api/lead-prompt?name=${encodeURIComponent(rest[1] ?? "lead")}`);
         console.log(r.prompt);
-        try { (await import("node:child_process")).execFileSync("pbcopy", { input: r.prompt }); console.error("\n(copied — paste it into the chat you want as your lead, new or existing)"); } catch {}
+        try { (await import("node:child_process")).execFileSync("pbcopy", { input: r.prompt }); console.error("\n(copied — paste it into the chat you want as your lead, new or existing. It carries a one-time code, so that chat is approved as soon as it reads it.)"); } catch {}
         return 0;
       }
       if (sub === "approve") {
@@ -167,10 +184,35 @@ async function main(): Promise<number> {
       const { uninstall } = await import("./install.ts");
       const a = await import("./autostart.ts");
       a.disableAutostart(); a.unlinkCli(); await stopHub();
-      console.log(`Removed gang hooks + MCP, login item and PATH link (backup: ${uninstall()}). The hub DB in ~/.gang is kept.`);
+      console.log(`Removed gang's hooks and tools from Claude Code and Codex, its login item, the gang skill links and the PATH link.\n` +
+        `Your settings from just before are backed up in ${uninstall()}. Gang's own data stays in ~/.gang; delete that folder to remove it too.`);
       return 0;
     }
     case "start": await client.ensureDaemon(); console.log(`gang hub running at ${HUB_URL}`); return 0;
+    case "doctor": {
+      const d = await import("./doctor.ts");
+      const { isInstalled, node } = await import("./install.ts");
+      const checks = d.requirements(node);
+      const add = (level: "ok" | "warn" | "fail", what: string, fix?: string) => checks.push({ level, what, fix });
+      if (isInstalled()) add("ok", "gang's hooks and tools are installed");
+      else add("fail", "gang isn't installed for every app here.", "Run `gang init`.");
+      const untrusted = d.apps().codex ? d.untrustedCodexHooks() : [];
+      if (untrusted?.length) add("fail", `Codex hasn't been told to trust gang's ${untrusted.join(", ")} hook${untrusted.length > 1 ? "s" : ""}, so it skips them.`,
+        "In Codex, open Settings → Hooks and trust the gang hooks.");
+      else if (untrusted) add("ok", "Codex trusts gang's hooks");
+      if (await client.healthy()) {
+        add("ok", `hub running at ${HUB_URL}`);
+        const h = await client.getJson(`${HUB_URL}/api/health?refresh=1`);
+        for (const i of h.issues ?? []) add("fail", i.text, i.fix);
+        const s = await client.getJson(`${HUB_URL}/api/state`);
+        if ((s.leads ?? []).some((l: any) => l.status === "approved")) add("ok", "you have a lead");
+        else add("warn", "no lead yet (optional)", "Run `gang lead prompt` and paste it into a chat.");
+      } else add("fail", "the hub isn't running.", "Run `gang start` (or `gang autostart on` so it starts at login).");
+      console.log(d.fmtChecks(checks));
+      const failed = checks.filter((c) => c.level === "fail").length;
+      console.log(failed ? `\n${failed} problem${failed > 1 ? "s" : ""} to fix.` : "\nAll good. GANG GANG 🤙");
+      return failed ? 1 : 0;
+    }
     case "status": console.log((await client.healthy()) ? `running at ${HUB_URL}` : "not running"); return 0;
     case "stop": console.log((await stopHub()) ? "stopped" + ((await import("./autostart.ts")).autostartEnabled() ? " (it starts again at next login; `gang autostart off` to prevent that)" : "") : "not running"); return 0;
     case "open": {

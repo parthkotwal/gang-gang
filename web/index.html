@@ -852,7 +852,7 @@ async function openLead() {
   const setup = `<div><label class="field">Paste this into the chat you want as your lead <span class="faint">(Claude or Codex, new or existing, any folder)</span></label>
       <div class="prompt" id="lPrompt">${esc(p)}</div>
       <div class="row" style="margin-top:8px"><button class="primary" id="lCopy">Copy prompt</button><span class="small muted" id="lCopied"></span></div></div>
-    <div class="small muted">It asks to become your lead. Approve it from the purple banner here, or run <code>gang lead approve</code>.</div>`;
+    <div class="small muted">It becomes your lead as soon as it reads this: the prompt carries a one-time setup code, so there's nothing to approve. Each copy works once, within a day and until the hub restarts; reopen this dialog for a fresh one.</div>`;
   openDialog("Your lead", `<div class="stack">
     <p class="muted" style="margin:0">Your lead is your own assistant chat above every team. It gets compact briefings (what's new, what needs you) and can do anything you can do here (message, wake, assign tasks, record decisions, pause), labeled <b>via lead</b>. It never starts agents or approves permission prompts.</p>
     ${lead ? `<div class="card on_call" style="border-top-color:var(--wake)"><div class="head">${avatar(lead.name)}<div class="who"><div class="name">${esc(lead.name)}</div><div class="title">${leadWhere(lead)}</div></div></div>

@@ -85,7 +85,7 @@ export async function runMcp() {
       depends_on: z.array(z.number().int()).optional(), supersedes: z.number().int().optional(), reply_to: z.number().int().optional(),
       cmd: z.string().optional(), cwd: z.string().optional(), folders: z.array(z.string()).optional(), lines: z.number().int().optional(),
       wake: z.boolean().optional(), on: z.boolean().optional(), peek: z.boolean().optional(), all: z.boolean().optional(),
-      existing: z.boolean().optional(), filter: z.string().optional(), settings: z.record(z.string(), z.any()).optional() });
+      existing: z.boolean().optional(), filter: z.string().optional(), code: z.string().optional().describe("register: the setup code from the user's prompt"), settings: z.record(z.string(), z.any()).optional() });
 
   await server.connect(new StdioServerTransport());
 }
