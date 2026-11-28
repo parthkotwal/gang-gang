@@ -9,6 +9,7 @@ const HELP = `GANG GANG! — a cross-agent hub for your Claude Code and Codex se
   gang init [--no-autostart] install hooks + MCP into ~/.claude and ~/.codex (backs up first),
                              start the hub at login, and put \`gang\` on your PATH
   gang uninstall             remove them again
+  gang incidents [days]      times you had to step in, with gang's guess at why (snapshots in ~/.gang/incidents)
   gang doctor                check this Mac's setup: requirements, hooks, Codex hook trust, hub, lead
   gang open                  open the dashboard (create teams, onboard agents, watch everything)
   gang new <team> [folder…]  create a team for one or more folders (default: this folder)
@@ -57,7 +58,9 @@ async function main(): Promise<number> {
       if (!t && required) throw new Error(`no team "${teamFlag}". Teams: ${teams.map((x) => x.name).join(", ") || "(none)"}`);
       return t;
     }
-    const covering = teams.filter((t) => t.folderList.some((f: string) => cwd === f || cwd.startsWith(f + "/")));
+    const { realpathSync } = await import("node:fs");
+    const real = (p: string) => { try { return realpathSync(p); } catch { return p; } };
+    const covering = teams.filter((t) => t.folderList.some((f: string) => [cwd, real(cwd)].some((c) => [f, real(f)].some((x) => c === x || c.startsWith(x + "/")))));
     if (covering.length === 1) return covering[0];
     if (!required) return undefined;
     if (covering.length > 1) throw new Error(`several teams cover this folder (${covering.map((t) => t.name).join(", ")}); pass --team`);
@@ -212,6 +215,17 @@ async function main(): Promise<number> {
       const failed = checks.filter((c) => c.level === "fail").length;
       console.log(failed ? `\n${failed} problem${failed > 1 ? "s" : ""} to fix.` : "\nAll good. GANG GANG 🤙");
       return failed ? 1 : 0;
+    }
+    case "incidents": {
+      const { listIncidents } = await import("./incidents.ts");
+      const list = listIncidents(paths.INCIDENTS_DIR, Number(rest[0] ?? 7));
+      if (!list.length) { console.log(`No step-ins recorded in the last ${rest[0] ?? 7} days. Nice.`); return 0; }
+      for (const i of list) {
+        console.log(`${new Date(i.at).toLocaleString()}  ${i.agent}  (${i.kind}) “${i.text}”`);
+        for (const x of i.suspects.length ? i.suspects : ["no obvious cause in gang's records"]) console.log(`    ↳ ${x}`);
+      }
+      console.log(`\nFull snapshots: ${paths.INCIDENTS_DIR}\nTo dig in, ask Claude in the gang-gang repo: "look at my recent gang incidents and find the bugs".`);
+      return 0;
     }
     case "status": console.log((await client.healthy()) ? `running at ${HUB_URL}` : "not running"); return 0;
     case "stop": console.log((await stopHub()) ? "stopped" + ((await import("./autostart.ts")).autostartEnabled() ? " (it starts again at next login; `gang autostart off` to prevent that)" : "") : "not running"); return 0;

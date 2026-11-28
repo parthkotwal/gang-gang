@@ -51,19 +51,25 @@ export function checkHealth(core: Core): Issue[] {
     if (untrusted?.length) add("cfg:codex-untrusted", `Codex hasn't been told to trust gang's ${untrusted.join(", ")} hook${untrusted.length > 1 ? "s" : ""}, so it skips them and Codex agents can't be woken or followed.`,
       "In Codex, open Settings → Hooks and trust the gang hooks.");
   }
-  // Codex's log: the only place a message typed into an on-call chat shows up (see watchCodexSteers)
+  // Codex's log: the only place a message typed into an on-call Codex chat shows up (see watchCodexSteers). Only a
+  // message typed while the chat is on call is logged that way, so a quiet day proves nothing: check the log's shape,
+  // and only expect such rows after heavy Codex use (many typed prompts in two weeks).
   const logs = process.env.GANG_CODEX_LOGS ?? join(codexHome, "logs_2.sqlite");
   const codexActive = recent("codex").filter((a) => a.last_seen > t - 6 * 3600_000);
   if (codexActive.length && existsSync(logs)) {
-    let n = -1;
+    let shape = true, steers = -1;
     try {
       const db = new DatabaseSync(logs, { readOnly: true });
       try {
-        n = Number((db.prepare(`SELECT COUNT(*) n FROM logs WHERE ts > ? AND target='codex_core::session::handlers'
-          AND feedback_log_body LIKE '%operation="turn_input"%'`).get(Math.floor(t / 1000) - 86_400) as any).n);
+        const cols = (db.prepare("PRAGMA table_info(logs)").all() as any[]).map((c) => c.name);
+        shape = ["ts", "target", "feedback_log_body"].every((c) => cols.includes(c));
+        if (shape) steers = Number((db.prepare(`SELECT COUNT(*) n FROM logs WHERE ts > ? AND target='codex_core::session::handlers'
+          AND feedback_log_body LIKE '%operation="turn_input"%'`).get(Math.floor(t / 1000) - 14 * 86_400) as any).n);
       } finally { db.close(); }
-    } catch { n = -1; }
-    if (n <= 0) add("fmt:codex-logs", "Gang can't find your messages in Codex's log anymore, so typing into an on-call Codex chat may hang at “Thinking” again.",
+    } catch { shape = false; }
+    const typed = Number((core.db.prepare(`SELECT COUNT(*) n FROM prompts p JOIN agents a ON a.team=p.team AND a.name=p.agent
+      WHERE a.runtime='codex' AND p.ts > ?`).get(t - 14 * 86_400_000) as any).n);
+    if (!shape || (steers === 0 && typed >= 15)) add("fmt:codex-logs", "Gang can't find your messages in Codex's log anymore, so typing into an on-call Codex chat may hang at “Thinking” again.",
       "Codex probably changed its log format; tell Claude to update gang's watchCodexSteers.");
   }
   // Codex transcripts: where gang reads usage limits and whether a turn is still running. One turn can span hours

@@ -7,6 +7,7 @@ export const GANG_HOME = process.env.GANG_HOME ?? join(homedir(), ".gang");
 export const DB_PATH = join(GANG_HOME, "gang.db");
 export const JOBS_DIR = join(GANG_HOME, "jobs");
 export const BACKUP_DIR = join(GANG_HOME, "backups");
+export const INCIDENTS_DIR = join(GANG_HOME, "incidents");
 export const DAEMON_LOG = join(GANG_HOME, "daemon.log");
 export const PID_FILE = join(GANG_HOME, "daemon.pid");
 export const PORT = Number(process.env.GANG_PORT ?? 7787);

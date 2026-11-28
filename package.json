@@ -12,7 +12,8 @@
   },
   "scripts": {
     "hub": "node src/cli.ts daemon",
-    "test": "GANG_NO_NOTIFY=1 node --no-warnings --test test/*.test.ts"
+    "test": "GANG_NO_NOTIFY=1 node --no-warnings --test test/*.test.ts",
+    "smoke": "node --no-warnings scripts/smoke.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",

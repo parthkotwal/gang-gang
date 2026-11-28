@@ -150,7 +150,12 @@ messages. Your own messages and wakes always work. Every time a guardrail stops 
 - **Health checks.** Gang relies on app behavior that isn't a public contract: hook timeouts, Codex's log and
   transcript formats. Every 30 minutes it checks its hooks are installed with the right settings and that those
   formats still look as expected, and tells you (once) if something broke after an app update. It also flags a Claude
-  chat that still drops off call after 10 minutes (it needs reopening to pick up gang's hook setting).
+  chat that still drops off call after 10 minutes (it needs reopening to pick up gang's hook setting), and a Codex
+  agent that keeps calling tools while gang hears no hooks from it (Codex skipping hooks whose trust went stale).
+- **Snapshots when you step in.** Each time you nudge an agent ("check your inbox", "continue", "are you done?",
+  "X finished"), gang saves what it knew at that moment to `~/.gang/incidents/`, with its best guess at why: the
+  agent wasn't listening and since when, wakes that never arrived, a message that never reached the lead, a recent
+  hub restart. `gang incidents` and the Health tab list them; to dig in, ask Claude in this repo to look at them.
 
 The CLI mirrors this: `gang new <team> [folders…]`, `gang teams`, `gang join <name> <role> [--team T] [--existing]`,
 `gang ls`, `gang send`, `gang wake`, `gang inbox`, `gang run --as <agent> -- <cmd>`, `gang jobs`. Run `gang` for help.
@@ -173,7 +178,11 @@ and the hub DB stays in `~/.gang/gang.db`.
 - `src/transcripts.ts`: transcript normalizer
 - `src/install.ts`: `gang init` / `gang uninstall`
 - `src/doctor.ts`: requirement checks, Codex hook trust, `gang doctor`
+- `src/incidents.ts`: step-in snapshots (`gang incidents`)
+- `scripts/smoke.ts`: the real-app smoke test
 - `web/index.html`: dashboard
 - `docs/`: research, design, spike and live-test results
 
-Tests: `npm test` (unit + end-to-end with real hub, MCP, and hook processes).
+Tests: `npm test` (unit + end-to-end with real hub, MCP, and hook processes). `npm run smoke` runs the real
+`codex` and `claude` CLIs against a throwaway hub and team, to catch app updates that changed hook, MCP or on-call
+behavior. It uses a few short turns of real usage, so run it after app updates.

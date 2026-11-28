@@ -130,14 +130,17 @@ Gang can't do everything. The **N need you** button (top bar) lists every case w
 
 Rule of thumb: **if you find yourself typing "continue", "check your inbox", "are you done?", or telling one agent
 that another finished, and none of the rows above explains it, that's a gang bug.** The Health tab counts these
-step-ins per day so they can be tracked down.
+step-ins per day, and each one saves a snapshot of what gang knew at that moment, with its guess at why. Run
+`gang incidents` to see them, or ask Claude in the gang-gang repo to "look at my recent gang incidents and find the
+bugs". That's how gang gets better without you having to remember what happened.
 
 ## 8. Troubleshooting
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | An agent has no gang tools | The chat was open before install, or it's a cloud chat (ChatGPT, claude.ai) | Reopen it as a Claude Code / Codex chat on this Mac |
-| A Codex agent never shows "on call" | Its hooks aren't trusted | `gang doctor`; Codex → Settings → Hooks |
+| A Codex agent never shows "on call" | Its hooks aren't trusted (or the trust went stale after gang changed them) | `gang doctor`; Codex → Settings → Hooks. The Health tab flags a Codex agent that's busy while gang hears nothing from it |
+| Something broke right after a Claude or Codex update | The app changed behavior gang relies on | `npm run smoke` in the gang-gang folder runs the real apps through a handoff and says which step failed |
 | A Codex chat sits at "Thinking" after you type | Gang didn't notice your message (Codex's log format may have changed) | Stop it and send again; check the Health tab |
 | A Claude agent stops listening 10 minutes after each turn | The chat started before gang set its hook timeout | Close and reopen that chat |
 | An agent shows **working** but isn't | The app closed mid-turn | Fixes itself within a few minutes |

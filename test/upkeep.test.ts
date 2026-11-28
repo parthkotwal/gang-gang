@@ -11,7 +11,7 @@ const DIR = process.env.GANG_HOME;
 const { Core } = await import("../src/core.ts");
 const { openDb } = await import("../src/db.ts");
 const { codexResetAt, claudeResetAt, nudgeKind, rolloutEvents } = await import("../src/limits.ts");
-const { Tailer, scanCodexLimits, reconcileStatus } = await import("../src/watch.ts");
+const { Tailer, scanCodexLimits, reconcileStatus, checkCodexHooks } = await import("../src/watch.ts");
 const { checkHealth } = await import("../src/health.ts");
 const { CLAUDE_ON_CALL_S } = await import("../src/install.ts");
 
@@ -241,4 +241,83 @@ test("bookkeeping Codex writes in the same moment as the limit error doesn't cou
     JSON.stringify({ timestamp: "2026-11-17T08:58:28.400Z", type: "token_usage_record", payload: {} }),
   ]);
   assert.equal(ev.at(-1)!.kind, "limit");
+});
+
+test("Nov 22 step-ins leave a snapshot with gang's guess at why: an asleep agent with undelivered wakes", async () => {
+  const { core, T } = setup();
+  const { readdirSync, readFileSync } = await import("node:fs");
+  core.incidentsDir = join(DIR, `inc-${Math.random()}`);
+  core.setStatus(core.agent(T, "reviewer-1")!, "asleep");
+  core.activity(T, "status", "reviewer-1", null, "on-call window ended, now asleep");
+  core.wake(T, "human", "reviewer-1", "re-review PR 524");
+  core.db.prepare("UPDATE wakes SET created=created-600000").run();
+  core.hookEvent("codex", "UserPromptSubmit", { session_id: "cx-rev", prompt: "check your gang inbox" });
+  const files = readdirSync(core.incidentsDir);
+  assert.equal(files.length, 1);
+  const inc = JSON.parse(readFileSync(join(core.incidentsDir, files[0]), "utf8"));
+  assert.equal(inc.kind, "inbox"); assert.equal(inc.agent, "reviewer-1");
+  assert.ok(inc.suspects.some((s: string) => /wasn't listening.*on-call window ended/.test(s)), inc.suspects.join("\n"));
+  assert.ok(inc.suspects.some((s: string) => /never delivered/.test(s)), inc.suspects.join("\n"));
+  assert.ok(inc.agents.some((a: any) => a.name === "reviewer-1" && a.status === "asleep"));
+  // ordinary requests aren't step-ins
+  core.hookEvent("codex", "UserPromptSubmit", { session_id: "cx-rev", prompt: "now add tests for the parser" });
+  assert.equal(readdirSync(core.incidentsDir).length, 1);
+});
+
+test("a relay to the lead (“researcher 1 finished”) snapshot names the agent message that never reached the lead", async () => {
+  const { core, T } = setup();
+  const { listIncidents } = await import("../src/incidents.ts");
+  core.incidentsDir = join(DIR, `inc-${Math.random()}`);
+  const lead = core.registerLead({ name: "lead", runtime: "claude", cwd: "/", session_id: "cl-lead" });
+  core.approveLead(lead.id);
+  // a message written straight to the DB, as if the forwarding had failed
+  core.db.prepare("INSERT INTO messages (team, from_agent, to_agent, kind, body, created) VALUES (?,?,?,?,?,?)").run(T, "impl-2", "human", "msg", "comparison done", Date.now() - 120_000);
+  core.hookEvent("claude", "UserPromptSubmit", { session_id: "cl-lead", prompt: "yeah impl-2 finished. what did it find?" });
+  const [inc] = listIncidents(core.incidentsDir);
+  assert.equal(inc.kind, "relay");
+  assert.ok(inc.suspects.some((s) => /impl-2 messaged you .*no record of passing it to the lead/.test(s)), inc.suspects.join("\n"));
+  assert.ok(inc.suspects.some((s) => /lead wasn't on call/.test(s)));
+});
+
+test("a Codex agent calling tools while gang hears no hooks from it is flagged (Codex skipping untrusted hooks); a hook clears it", () => {
+  const { core, T } = setup();
+  const path = join(DIR, `rollout-${Math.random()}.jsonl`);
+  const call = (min: number) => JSON.stringify({ timestamp: new Date(Date.now() - min * 60_000).toISOString(), type: "response_item",
+    payload: { type: "custom_tool_call", name: "exec", input: "ls" } }) + "\n";
+  writeFileSync(path, [40, 30, 20, 10, 5, 2].map(call).join(""));
+  core.db.prepare("UPDATE agents SET transcript_path=?, created=? WHERE name='reviewer-1'").run(path, Date.now() - 3600_000);
+  checkCodexHooks(core);
+  const i = core.issues.get(`hooks:${T}/reviewer-1`);
+  assert.ok(i, "flagged");
+  assert.match(i!.text, /never has/);
+  assert.match(i!.fix!, /trust the gang hooks again/);
+  assert.equal(core.needsYou().issues.length, 1);
+  // the hooks work again: one hook event after the calls clears it
+  core.hookEvent("codex", "PostToolUse", { session_id: "cx-rev", tool_name: "exec" });
+  checkCodexHooks(core);
+  assert.equal(core.issues.has(`hooks:${T}/reviewer-1`), false);
+  // a healthy agent's calls all came before its last hook: nothing to flag
+  writeFileSync(path, [3, 2, 1.5].map(call).join(""));
+  checkCodexHooks(core);
+  assert.equal(core.issues.size, 0);
+});
+
+test("smoke test, Nov 28: a quiet day in Codex's log isn't a format change; a missing column or heavy use with no rows is", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { core, T } = setup();
+  process.env.CODEX_HOME = join(DIR, `codex-${Math.random()}`);
+  const logs = join(DIR, `logs-${Math.random()}.sqlite`);
+  process.env.GANG_CODEX_LOGS = logs;
+  process.env.GANG_CLAUDE_SETTINGS = join(DIR, "none.json");
+  const make = (cols: string) => { const db = new DatabaseSync(logs); db.exec(`DROP TABLE IF EXISTS logs; CREATE TABLE logs (${cols})`); db.close(); };
+  const has = () => checkHealth(core).some((i) => i.key === "fmt:codex-logs");
+  make("id INTEGER PRIMARY KEY, ts INTEGER, target TEXT, feedback_log_body TEXT");
+  assert.equal(has(), false, "no steers lately, nothing typed: fine");
+  for (let i = 0; i < 15; i++) core.hookEvent("codex", "UserPromptSubmit", { session_id: "cx-rev", prompt: `do thing ${i}` });
+  assert.equal(has(), true, "lots of typing to Codex and never a logged steer: suspicious");
+  make("id INTEGER PRIMARY KEY, ts INTEGER, message TEXT");
+  core.db.prepare("DELETE FROM prompts").run();
+  assert.equal(has(), true, "the columns gang reads are gone");
+  delete process.env.CODEX_HOME; delete process.env.GANG_CODEX_LOGS; delete process.env.GANG_CLAUDE_SETTINGS;
+  void T;
 });

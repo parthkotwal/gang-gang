@@ -515,3 +515,17 @@ test("the Claude Stop hook is installed with a timeout covering the on-call wait
   assert.equal(stop.asyncRewake, true);
   assert.ok(stop.timeout >= CLAUDE_ON_CALL_S && CLAUDE_ON_CALL_S >= 24 * 3600, `timeout ${stop.timeout}s`);
 });
+
+test("smoke test, Nov 28: a team set up as /var/… matches an agent reporting /private/var/… (macOS links), no second team", async () => {
+  const { realpathSync, mkdirSync } = await import("node:fs");
+  const core = new Core(openDb(join(process.env.GANG_HOME!, `t${Math.random()}.db`)), { metaReader: noMeta, notify: () => {} });
+  const dir = join(mkdtempSync(join(tmpdir(), "gang-link-")), "repo");
+  mkdirSync(dir);
+  assert.ok(dir.startsWith("/var/"), `tmpdir is under /var here (${dir})`);
+  const team = core.createTeam("smoke", [dir]);
+  const real = realpathSync(dir);
+  assert.notEqual(real, dir);
+  assert.equal(core.resolveTeam(null, real).id, team.id);
+  assert.equal(core.resolveTeam(null, join(real, "src")).id, team.id);
+  assert.equal(core.teams().length, 1);
+});

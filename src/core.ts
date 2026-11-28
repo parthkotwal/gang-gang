@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { execFile } from "node:child_process";
+import { realpathSync } from "node:fs";
 import { basename, isAbsolute, resolve } from "node:path";
 import { homedir } from "node:os";
 import type { Agent, Claim, Decision, Lead, Message, Session, Status, Task, Team, Wake } from "./db.ts";
@@ -8,6 +9,7 @@ import { now, slug } from "./db.ts";
 import { projectFor } from "./paths.ts";
 import { sessionMeta } from "./meta.ts";
 import { claudeResetAt, fmtTime, nudgeKind } from "./limits.ts";
+import { saveIncident } from "./incidents.ts";
 
 export const WAKE_LIMIT_PER_HOUR = Number(process.env.GANG_WAKE_LIMIT ?? 12);
 
@@ -39,6 +41,9 @@ type Waiter = { team: string; name: string; resolve: (text: string | null) => vo
 export type HookResult = { context?: string | null; deny?: string | null };
 
 /** All hub state transitions. HTTP-free so it can be tested directly. */
+/** The folder's real path (symlinks resolved), or the path as given if it doesn't exist. */
+export function realPath(p: string): string { try { return realpathSync(p); } catch { return p; } }
+
 export class Core {
   db: DatabaseSync;
   waiters = new Map<string, Waiter>(); // session_id -> pending Stop-hook long-poll
@@ -49,6 +54,10 @@ export class Core {
   /** Things wrong with gang's hookup to the apps (see health.ts), keyed so each shows once. */
   issues = new Map<string, { key: string; text: string; fix?: string; since: number; agent?: string }>();
   leadNoticedAt = new Map<string, number>();
+  /** When this hub process started (a recent restart can explain a dropped wake). */
+  startedAt = now();
+  /** Where step-in snapshots go (see incidents.ts); null = don't save them (tests opt in). */
+  incidentsDir: string | null = null;
   /** Reports to the user are batched for this long before waking the lead (several often arrive together). */
   leadBatchMs = 20_000;
   private leadBatch: ReturnType<typeof setTimeout> | null = null; // lead id -> when it last got a notice (approvals are live state)
@@ -151,7 +160,11 @@ export class Core {
   }
 
   teamsForPath(path: string): Team[] {
-    return this.teams().filter((t) => t.folderList.some((f) => path === f || path.startsWith(f + "/")));
+    // compare real paths too: on macOS /var, /tmp and /etc are links into /private, and a project may sit behind a
+    // symlink, so the app can report a folder differently from how the team was set up (that once made a second team)
+    const paths = new Set([path, realPath(path)]);
+    const under = (p: string, f: string) => p === f || p.startsWith(f.endsWith("/") ? f : f + "/");
+    return this.teams().filter((t) => t.folderList.some((f) => { const fs = [f, realPath(f)]; return [...paths].some((p) => fs.some((x) => under(p, x))); }));
   }
   /** Pick the team for a registering agent: explicit name, else the one team covering its folder. */
   resolveTeam(requested: string | null | undefined, cwd: string): Team {
@@ -1033,7 +1046,9 @@ export class Core {
   recordPrompt(team: string, agent: string, text: string) {
     // Claude's own background-task notices arrive as prompts too; they aren't the user
     if (!text.trim() || text.includes("[gang]") || text.trimStart().startsWith("<task-notification>")) return;
-    this.db.prepare("INSERT INTO prompts (team, agent, ts, nudge, text) VALUES (?,?,?,?,?)").run(team, agent, now(), nudgeKind(text), text.slice(0, 300));
+    const kind = nudgeKind(text);
+    this.db.prepare("INSERT INTO prompts (team, agent, ts, nudge, text) VALUES (?,?,?,?,?)").run(team, agent, now(), kind, text.slice(0, 300));
+    if (kind && this.incidentsDir) saveIncident(this, this.incidentsDir, team, agent, kind, text);
   }
   /** Per day: what the user typed (and how much of it was nudging), and how wakes and lead hand-offs went. */
   stepInStats(days = 7) {

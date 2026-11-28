@@ -87,11 +87,42 @@ export function reconcileStatus(core: Core) {
   }
 }
 
+/** Codex tool calls (with their times) in a rollout's tail. */
+export function codexToolCalls(path: string, bytes = 4_000_000): number[] {
+  const out: number[] = [];
+  for (const l of tailFile(path, bytes).split("\n")) {
+    const m = l.match(/^\{"timestamp":"([^"]+)".*?"payload":\{"type":"(?:custom_tool_call|function_call)"/);
+    if (m) { const t = Date.parse(m[1]); if (t) out.push(t); }
+  }
+  return out;
+}
+
+/** A Codex agent that keeps calling tools while gang hears no hooks from it: Codex is skipping gang's hooks (never
+ * trusted, or the trust went stale when gang changed them), so it can't be woken or followed. Nothing else says so. */
+export function checkCodexHooks(core: Core, t = now()) {
+  for (const a of core.agents()) {
+    if (a.runtime !== "codex" || !a.session_id || !a.transcript_path || !existsSync(a.transcript_path)) continue;
+    const key = `hooks:${a.team}/${a.name}`;
+    if (core.waiters.has(a.session_id)) { core.issues.delete(key); continue; }
+    const lastHook = core.session(a.session_id)?.last_seen ?? 0;
+    const after = Math.max(lastHook, a.created) + 60_000;
+    const calls = codexToolCalls(a.transcript_path).filter((x) => x > after);
+    const silent = calls.length >= 5 && t - Math.max(...calls) < 6 * 3600_000;
+    if (!silent) { core.issues.delete(key); continue; }
+    if (core.issues.has(key)) continue;
+    const text = `${a.name} has made ${calls.length} tool calls in Codex since gang last heard a hook from it` +
+      `${lastHook ? ` (${Math.round((t - lastHook) / 60_000)} min ago)` : " (it never has)"}, so Codex is skipping gang's hooks and ${a.name} can't be woken or followed up.`;
+    const fix = `In Codex, open Settings → Hooks and trust the gang hooks again (\`gang doctor\` lists any never trusted), then send anything in ${a.name}'s chat.`;
+    core.issues.set(key, { key, text, fix, since: t, agent: a.name });
+    core.trip(a.team, key, `Gang problem: ${text} ${fix}`, "gang: something's wrong with gang");
+  }
+}
+
 export function startWatch(core: Core, opts: { fastMs?: number; slowMs?: number; healthMs?: number } = {}) {
   const tailer = new Tailer();
   const safe = (f: () => void) => () => { try { f(); } catch (e) { console.error(`[${new Date().toISOString()}] watch:`, e); } };
   const fast = safe(() => { scanCodexLimits(core, tailer); core.limitTick(); });
-  const slow = safe(() => reconcileStatus(core));
+  const slow = safe(() => { reconcileStatus(core); checkCodexHooks(core); });
   const health = safe(() => { refreshHealth(core); });
   const timers = [
     setInterval(fast, opts.fastMs ?? Number(process.env.GANG_WATCH_MS ?? 30_000)),
