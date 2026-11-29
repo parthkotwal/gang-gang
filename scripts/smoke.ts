@@ -37,7 +37,9 @@ async function until<T>(what: string, ms: number, f: () => Promise<T | null | un
   return null;
 }
 function run(name: string, cmd: string, args: string[], extraEnv: object = {}) {
-  const p = spawn(cmd, args, { cwd: DIR, env: { ...env, ...extraEnv }, stdio: ["ignore", "pipe", "pipe"] });
+  const merged: Record<string, string | undefined> = { ...env, ...extraEnv };
+  for (const k of Object.keys(merged)) if (merged[k] === undefined) delete merged[k];
+  const p = spawn(cmd, args, { cwd: DIR, env: merged as NodeJS.ProcessEnv, stdio: ["ignore", "pipe", "pipe"] });
   const out: string[] = [];
   p.stdout!.on("data", (d) => out.push(String(d))); p.stderr!.on("data", (d) => out.push(String(d)));
   let exited: number | null = null;
@@ -113,7 +115,10 @@ async function main() {
     "2) Call the gang `send` tool to impl-1 with kind \"handoff\" and body: \"Create a file named hello.txt in the repo root containing " +
     "exactly the word gang, then use the gang send tool to tell planner-1 (kind answer) the single word: done.\" 3) End your turn.";
   const started = Date.now();
-  const claude = run("claude", "claude", ["-p", claudePrompt, "--allowedTools", "mcp__gang", "--output-format", "text"]);
+  // run from inside a Claude session (e.g. the desktop app's Code tab), the environment points a child `claude` at
+  // that session's own login and marks it as nested: drop that so it uses the CLI's own sign-in, as in a terminal
+  const hostEnv = Object.fromEntries(Object.keys(process.env).filter((k) => /^CLAUDE|^ANTHROPIC_BASE_URL$/.test(k)).map((k) => [k, undefined]));
+  const claude = run("claude", "claude", ["-p", claudePrompt, "--allowedTools", "mcp__gang", "--output-format", "text"], hostEnv);
   const cl = await Promise.race([claude.done, sleep(240_000).then(() => null)]);
   if (cl === null) fail("claude -p didn't finish within 4 minutes (is gang's async Stop hook holding a one-shot run open?)");
   else info(`claude -p finished in ${Math.round((Date.now() - started) / 1000)} s (exit ${cl})`);
@@ -123,7 +128,7 @@ async function main() {
     claude.save();
     const text = claude.out.join("");
     if (/Failed to authenticate|OAuth session expired|not logged in|Please run \/login|Invalid API key/i.test(text))
-      fail(`not a gang problem: the Claude CLI isn't signed in (${text.trim().split("\n")[0].slice(0, 120)}). Run \`claude\` in a terminal and sign in, then run this again`);
+      fail(`not a gang problem: the Claude CLI isn't signed in (${text.trim().split("\n")[0].slice(0, 120)}). In a terminal run \`claude\`, type /login and finish signing in, then run this again`);
     else fail(`Claude (claude -p) never registered as planner-1: ${text.trim().slice(-200)}`);
   }
   if (planner && !planner.session_id) fail("Claude's session was never bound (its PostToolUse hook didn't reach the hub)");
