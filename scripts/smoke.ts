@@ -156,7 +156,7 @@ async function main() {
     else fail("Codex didn't go back on call after the woken turn");
   }
   const pl = await agent(team, "planner-1");
-  if (pl) info(`planner-1 (claude -p, exited) is now shown as "${pl.status}"; one-shot runs can't be woken afterwards, as expected`);
+  if (pl) info(`planner-1 (claude -p, exited) is shown as "${pl.status}" for now; gang marks it asleep within ~2 min once it sees the turn ended (one-shot runs can't be woken afterwards)`);
 
   // 5. Let the Codex one-shot go
   if (!codex.exitedAt()) {
