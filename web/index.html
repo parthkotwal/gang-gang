@@ -396,9 +396,14 @@ function render(force) {
   });
 }
 
-let statsCache = null, statsAt = 0;
+let statsErr = false, statsCache = null, statsAt = 0;
 function healthHtml() {
-  if (Date.now() - statsAt > 60_000) { statsAt = Date.now(); fetch("/api/stats").then((r) => r.json()).then((j) => { statsCache = j; render(true); }); }
+  if (Date.now() - statsAt > 60_000) {
+    statsAt = Date.now();
+    // a failed fetch (say, mid hub restart) retries in 10 s instead of showing "Loading…" for a minute
+    fetch("/api/stats").then((r) => r.json()).then((j) => { statsCache = j; statsErr = false; render(true); })
+      .catch(() => { statsAt = Date.now() - 50_000; statsErr = true; render(true); });
+  }
   const issues = S.needs?.issues || [];
   const days = statsCache?.days || [];
   const pct = (a, b) => b ? `${Math.round(100 * a / b)}%` : "–";
@@ -413,7 +418,7 @@ function healthHtml() {
       <div class="small muted" style="margin-top:8px">Nudges are things you typed only to keep agents moving: “continue”, “check your inbox”, “are you done?”, or telling the lead an agent finished. Gang should make these rare.</div>
       ${(statsCache.incidents || []).length ? `<div class="small" style="margin-top:10px"><b>Step-ins, with what gang knew then</b> <span class="faint">(snapshots in ~/.gang/incidents; run <code>gang incidents</code>, or ask Claude to look at them)</span>${statsCache.incidents.slice(0, 8).map((n) => `<div style="margin-top:6px"><span class="faint">${esc(n.agent.replace(/^lead:/, "lead "))} · ${ago(n.at)}: “${esc(n.text.slice(0, 80))}”</span>${(n.suspects || []).slice(0, 3).map((x) => `<div class="faint" style="margin-left:12px">↳ ${esc(x)}</div>`).join("") || `<div class="faint" style="margin-left:12px">↳ no obvious cause in gang's records</div>`}</div>`).join("")}</div>`
         : (statsCache.recent_nudges || []).length ? `<div class="small" style="margin-top:10px"><b>Recent nudges</b>${statsCache.recent_nudges.slice(0, 8).map((n) => `<div class="faint">${esc(n.agent.replace(/^lead:/, "lead "))} · ${ago(n.ts)}: “${esc(n.text.slice(0, 80))}”</div>`).join("")}</div>` : ""}`
-      : `<div class="empty">${statsCache ? "Nothing recorded yet. Gang counts what you type to agents from now on." : "Loading…"}</div>`}</section></div>`;
+      : `<div class="empty">${statsCache ? "Nothing recorded yet. Gang counts what you type to agents from now on." : statsErr ? "Couldn't reach the hub; trying again…" : "Loading…"}</div>`}</section></div>`;
 }
 
 function onboardingHtml() {
@@ -643,20 +648,25 @@ async function sendCompose() {
 function composeTo(name) { setTab("overview"); setTimeout(() => { $("cTo").value = name; $("cBody").focus(); }, 0); }
 async function wakeAgent(name) {
   const ag = agentByName(name);
-  const asleep = ag && (ag.status === "asleep" || ag.status === "offline");
+  const asleep = ag && (ag.status === "asleep" || ag.status === "offline" || ag.status === "idle");
   openDialog(`Wake ${name}`, (asleep
-    ? `<div class="approval" style="margin-top:0"><b>${esc(name)} is asleep</b>, so it isn't listening for wakes and can't be resumed from here. Your message will wait in its inbox. To resume it, open its thread in ${esc(appLabel(ag))}${ag.title ? ` (“${esc(ag.title)}”)` : ""} and send anything, e.g. “check your gang inbox”.</div>`
+    ? `<div class="approval" style="margin-top:0"><b>${esc(name)} is ${ag.status === "idle" ? "off call" : "asleep"}</b>, so it isn't listening for wakes and can't be resumed from here. Your message will wait in its inbox. To resume it, open its thread in ${esc(appLabel(ag))}${ag.title ? ` (“${esc(ag.title)}”)` : ""} and send anything, e.g. “check your gang inbox”.</div>`
     : `<p class="muted" style="margin-top:0">${esc(name)} gets this as a message and, if it's on call, resumes right away.</p>`) + `
     <textarea id="wReason" rows="3" style="width:100%">Please check your gang inbox.</textarea>`,
     `<button class="primary" id="wGo">Wake</button>`);
   $("wGo").onclick = async () => {
     const r = await api("/api/wake", { to: name, reason: $("wReason").value }); dlg.close();
-    toast(r.method === "notified" ? `${name} is asleep: message left in its inbox. Open its thread to resume it.` : r.note); refresh();
+    toast(r.method === "notified" ? `${name} is ${ag?.status === "idle" ? "off call" : "asleep"}: message left in its inbox. Open its thread to resume it.` : r.note); refresh();
   };
 }
 async function setWakeable(name, on) {
-  await api("/api/agent/wakeable", { name, on });
-  toast(on ? `${name} will wait on call after each turn` : `${name} will go idle after each turn; type to it anytime`); await refresh(); render(true);
+  // the checkbox keeps focus, and a focused input holds back re-renders: let go of it however this turns out
+  document.activeElement?.blur?.();
+  try {
+    await api("/api/agent/wakeable", { name, on });
+    toast(on ? `${name} will wait on call after each turn` : `${name} will go idle after each turn; type to it anytime`);
+  } catch (e) { if (!e.shown) toast(`Couldn't change ${name}'s on-call switch: ${e.message}`); }
+  finally { try { await refresh(); } catch {} render(true); } // shows the switch as it really is
 }
 async function releaseLead(id) {
   const r = await api("/api/lead/release", { id });

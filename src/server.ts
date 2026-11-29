@@ -207,7 +207,7 @@ export function createHub(opts: { dbPath?: string; notify?: (t: string, b: strin
       decisions: core.decisions(T, true),
       claims: core.activeClaims(T),
       human: { messages: humanMsgs, unread: (humanMsgs as any[]).filter((m) => !m.read_at).length },
-      needs: (() => { const n = core.needsYou(); return { limited: n.limited.filter((x) => x.team === T), stuck: n.stuck.filter((x: any) => x.team === T), issues: n.issues }; })(),
+      needs: (() => { const n = core.needsYou(); return { limited: n.limited.filter((x) => x.team === T), stuck: n.stuck.filter((x: any) => x.team === T), issues: n.issues.filter((i: any) => !i.team || i.team === T) }; })(),
     };
   }
 
@@ -233,6 +233,8 @@ export function createHub(opts: { dbPath?: string; notify?: (t: string, b: strin
           return;
         }
         const text = await core.stopWait(b.payload?.session_id, Number(b.timeout_ms ?? 3_500_000), (cb) => res.on("close", cb));
+        // the app is still talking to gang right up to here (its turn record is written after this): count it as heard
+        if (b.payload?.session_id) core.db.prepare("UPDATE sessions SET last_seen=? WHERE session_id=?").run(Date.now(), b.payload.session_id);
         if (!res.writableEnded && !res.destroyed) send(res, 200, { text });
         return;
       }
@@ -288,7 +290,8 @@ export function createHub(opts: { dbPath?: string; notify?: (t: string, b: strin
             return send(res, 200, { ok: true });
           }
           case "/api/send": {
-            const m = core.send(T, HUMAN, b.to, b.body, b.kind ?? "msg", b.reply_to ?? null, { wake: b.wake !== false });
+            // a message to everyone never wakes (see Core.send); for one agent, the wake box decides
+            const m = core.send(T, HUMAN, b.to, b.body, b.kind ?? "msg", b.reply_to ?? null, b.to === "*" ? {} : { wake: b.wake !== false });
             return send(res, 200, { id: m.id, wake: m.wake ?? null });
           }
           case "/api/wake": return send(res, 200, core.wake(T, HUMAN, b.to, b.reason || "The user wants you to check your inbox."));

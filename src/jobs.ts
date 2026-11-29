@@ -109,7 +109,7 @@ export class Jobs {
     if (j.owner === "human" || !this.core.agent(j.team, j.owner)) { this.core.notify(`gang: job #${j.id} ${status}`, j.name); return; }
     if (j.notify === "none") return;
     if (j.notify === "wake") this.core.wake(j.team, HUB, j.owner, body, { exempt: true });
-    else this.core.send(j.team, HUB, j.owner, body, "job");
+    else this.core.send(j.team, HUB, j.owner, body, "job", null, { wake: false }); // --notify message: inbox only
   }
 
   startPolling(ms = 2000) { this.timer = setInterval(() => { try { this.poll(); } catch (e) { console.error(e); } }, ms); }

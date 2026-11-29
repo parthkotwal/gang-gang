@@ -467,11 +467,11 @@ test("direct messages wake the recipient; fyi, findings, decisions and plain age
   assert.doesNotMatch(h.wake.note, /impl:/);
   assert.match((await pp)!, /P1 fixed/); assert.match((await pr)!, /P1 fixed/);
   core.inbox(T, "planner"); core.inbox(T, "rev");
-  // the user's broadcast wakes everyone who's on call
-  const pi = core.stopWait("s-impl", 5000, never); pr = core.stopWait("s-rev", 5000, never);
-  assert.equal(core.send(T, "human", "*", "please check your inboxes!").wake.method, "broadcast");
-  assert.match((await pi)!, /check your inboxes/);
-  assert.match((await pr)!, /check your inboxes/);
+  // the user's own broadcast wakes no one (a turn each), even when asked to: the user wakes agents one by one
+  const pi = core.stopWait("s-impl", 300, never); pr = core.stopWait("s-rev", 300, never);
+  assert.equal(core.send(T, "human", "*", "please check your inboxes!", "msg", null, { wake: true }).wake, undefined);
+  assert.equal(await pi, null); assert.equal(await pr, null);
+  core.inbox(T, "impl"); core.inbox(T, "rev");
   // the lead acting for the user: direct messages wake, fyi doesn't
   core.via = "lead";
   assert.equal(core.send(T, "human", "impl", "note for later", "fyi").wake, undefined);
@@ -528,4 +528,59 @@ test("smoke test, Nov 28: a team set up as /var/… matches an agent reporting /
   assert.equal(core.resolveTeam(null, real).id, team.id);
   assert.equal(core.resolveTeam(null, join(real, "src")).id, team.id);
   assert.equal(core.teams().length, 1);
+});
+
+// ---------- review fixes, Nov 28 ----------
+test("on-call off: a wake whose message was already read doesn't park the agent on call", async () => {
+  const { core, T } = setup();
+  core.setWakeable(T, "impl", false);
+  core.send(T, "planner", "impl", "please rerun"); // impl is working: a pending wake
+  core.inbox(T, "impl");                            // ...that it reads at a tool call
+  assert.equal(await core.stopWait("s-impl", 5000, never), null, "ends the turn instead of waiting");
+  assert.equal(core.agent(T, "impl")!.status, "idle");
+  assert.ok(!core.waiters.has("s-impl"));
+});
+
+test("a broadcast from the user never wakes; --notify message jobs only leave a message", async () => {
+  const { core, T } = setup();
+  const p = core.stopWait("s-plan", 300, never);
+  assert.equal(core.send(T, "human", "*", "standup in 5", "question").wake, undefined);
+  assert.equal(await p, null);
+  const q = core.stopWait("s-plan", 300, never);
+  assert.equal(core.send(T, "gang", "planner", "Job #1 succeeded", "job", null, { wake: false }).wake, undefined);
+  assert.equal(await q, null);
+});
+
+test("guardrail alerts: one per kind per 10 minutes, however the wording changes", () => {
+  const { core, T } = setup();
+  for (const who of ["planner", "impl", "rev"]) core.trip(T, "rate_limited", `${who} has had 12 wakes this hour`);
+  const alerts = core.db.prepare("SELECT COUNT(*) n FROM messages WHERE kind='guardrail' AND team=?").get(T) as any;
+  assert.equal(alerts.n, 1);
+});
+
+test("an agent's own gang problem belongs to its team and goes when the agent is removed or its chat reopens", () => {
+  const { core, T } = setup();
+  const other = core.createTeam("Other", ["/other"]).id;
+  core.issues.set(`claude10:${T}/planner`, { key: `claude10:${T}/planner`, text: "x", since: Date.now(), agent: "planner", team: T });
+  core.issues.set(`hooks:${T}/impl`, { key: `hooks:${T}/impl`, text: "y", since: Date.now(), agent: "impl", team: T });
+  core.hookEvent("claude", "SessionStart", { session_id: "s-plan", source: "resume" });
+  assert.ok(!core.issues.has(`claude10:${T}/planner`), "reopened chat clears it");
+  core.removeAgent(T, "impl");
+  assert.ok(!core.issues.has(`hooks:${T}/impl`), "removed agent clears it");
+  void other;
+});
+
+test("step-in stats: a wake delivered late, or read first, isn't counted as missed", () => {
+  const { core, T } = setup();
+  const t = Date.now() - 3600_000;
+  const ins = core.db.prepare("INSERT INTO wakes (team, from_agent, to_agent, reason, created, exempt, method, delivered_at) VALUES (?,?,?,?,?,?,?,?)");
+  ins.run(T, "impl", "planner", "a", t, 0, "on_call", t + 1000);
+  ins.run(T, "impl", "planner", "b", t, 0, "waiting", t + 600_000);  // delivered when its turn ended
+  ins.run(T, "impl", "planner", "c", t, 0, "read", t + 5000);       // read at a tool call first
+  ins.run(T, "impl", "planner", "d", t, 0, "notified", null);       // never got through
+  ins.run(T, "impl", "planner", "e", Date.now(), 0, null, null);    // just sent: not missed yet
+  const rows = core.stepInStats(1);
+  const sum = (k: string) => rows.reduce((n: number, r: any) => n + r[k], 0);
+  assert.equal(sum("wakes_delivered"), 3);
+  assert.equal(sum("wakes_missed"), 1);
 });

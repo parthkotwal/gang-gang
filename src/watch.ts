@@ -97,6 +97,16 @@ export function codexToolCalls(path: string, bytes = 4_000_000): number[] {
   return out;
 }
 
+/** When Codex turns finished (task_complete), from a rollout's tail. */
+export function codexTurnEnds(path: string, bytes = 4_000_000): number[] {
+  const out: number[] = [];
+  for (const l of tailFile(path, bytes).split("\n")) {
+    const m = l.match(/^\{"timestamp":"([^"]+)".*?"payload":\{"type":"task_complete"/);
+    if (m) { const t = Date.parse(m[1]); if (t) out.push(t); }
+  }
+  return out;
+}
+
 /** A Codex agent that keeps calling tools while gang hears no hooks from it: Codex is skipping gang's hooks (never
  * trusted, or the trust went stale when gang changed them), so it can't be woken or followed. Nothing else says so. */
 export function checkCodexHooks(core: Core, t = now()) {
@@ -107,13 +117,19 @@ export function checkCodexHooks(core: Core, t = now()) {
     const lastHook = core.session(a.session_id)?.last_seen ?? 0;
     const after = Math.max(lastHook, a.created) + 60_000;
     const calls = codexToolCalls(a.transcript_path).filter((x) => x > after);
-    const silent = calls.length >= 5 && t - Math.max(...calls) < 6 * 3600_000;
+    // Codex runs gang's Stop hook at the end of every turn, so a finished turn gang never heard about is proof. Tool
+    // calls alone are weaker (not every tool call need fire a hook: the desktop app's code-mode `exec` wraps others),
+    // so without a finished turn it takes a long busy stretch with no hook at all.
+    const turns = codexTurnEnds(a.transcript_path).filter((x) => x > after);
+    const recentEnough = (xs: number[]) => xs.length > 0 && t - Math.max(...xs) < 6 * 3600_000;
+    const silent = (turns.length >= 1 && calls.length >= 1 && recentEnough(turns)) ||
+      (calls.length >= 30 && Math.max(...calls) - Math.min(...calls) > 15 * 60_000 && recentEnough(calls));
     if (!silent) { core.issues.delete(key); continue; }
     if (core.issues.has(key)) continue;
     const text = `${a.name} has made ${calls.length} tool calls in Codex since gang last heard a hook from it` +
       `${lastHook ? ` (${Math.round((t - lastHook) / 60_000)} min ago)` : " (it never has)"}, so Codex is skipping gang's hooks and ${a.name} can't be woken or followed up.`;
     const fix = `In Codex, open Settings → Hooks and trust the gang hooks again (\`gang doctor\` lists any never trusted), then send anything in ${a.name}'s chat.`;
-    core.issues.set(key, { key, text, fix, since: t, agent: a.name });
+    core.issues.set(key, { key, text, fix, since: t, agent: a.name, team: a.team });
     core.trip(a.team, key, `Gang problem: ${text} ${fix}`, "gang: something's wrong with gang");
   }
 }

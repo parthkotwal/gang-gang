@@ -4,7 +4,7 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { appendFileSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, openSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -93,7 +93,8 @@ function codexSteer(thread: string) {
 }
 
 before(async () => {
-  daemon = spawn(process.execPath, ["--no-warnings", CLI, "daemon"], { env, stdio: "ignore" });
+  // the hub's errors go to hub-stderr.log in the test's temp folder (a crash shows up as ECONNRESET otherwise)
+  daemon = spawn(process.execPath, ["--no-warnings", CLI, "daemon"], { env, stdio: ["ignore", "ignore", openSync(join(HOME, "hub-stderr.log"), "a")] });
   for (let i = 0; i < 50; i++) { try { if ((await fetch(`${URL}/health`)).ok) break; } catch {} await sleep(100); }
   TEAM = (await post("/api/teams/create", { name: "Evals", folders: [WORK] })).id;
   codex = await mcp("codex-mcp-client");

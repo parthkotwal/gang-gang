@@ -179,6 +179,8 @@ test("stepping in: your nudges from the logs are recognized, real requests aren'
   assert.deepEqual(today.nudge_kinds, { continue: 1 });
   core.setStatus(core.agent(T, "reviewer-1")!, "asleep");
   core.send(T, "impl-2", "reviewer-1", "please look", "question"); // reviewer-1 isn't on call → not delivered
+  assert.equal(core.stepInStats(1)[0].wakes_missed, 0, "not missed yet: it may still get through");
+  core.db.prepare("UPDATE wakes SET created=? WHERE to_agent='reviewer-1'").run(Date.now() - 31 * 60_000);
   assert.equal(core.stepInStats(1)[0].wakes_missed, 1);
 });
 
@@ -315,8 +317,14 @@ test("a Codex agent calling tools while gang hears no hooks from it is flagged (
   const path = join(DIR, `rollout-${Math.random()}.jsonl`);
   const call = (min: number) => JSON.stringify({ timestamp: new Date(Date.now() - min * 60_000).toISOString(), type: "response_item",
     payload: { type: "custom_tool_call", name: "exec", input: "ls" } }) + "\n";
-  writeFileSync(path, [40, 30, 20, 10, 5, 2].map(call).join(""));
+  const ended = (min: number) => rollout(new Date(Date.now() - min * 60_000).toISOString(), { type: "task_complete" });
   core.db.prepare("UPDATE agents SET transcript_path=?, created=? WHERE name='reviewer-1'").run(path, Date.now() - 3600_000);
+  // busy, no hooks heard, but no finished turn and only a short stretch: not enough (not every call fires a hook)
+  writeFileSync(path, [10, 8, 6, 5, 4, 3, 2].map(call).join(""));
+  checkCodexHooks(core);
+  assert.equal(core.issues.has(`hooks:${T}/reviewer-1`), false);
+  // a turn that finished without gang hearing its Stop hook is proof
+  writeFileSync(path, [40, 30, 20, 10, 5, 2].map(call).join("") + ended(1));
   checkCodexHooks(core);
   const i = core.issues.get(`hooks:${T}/reviewer-1`);
   assert.ok(i, "flagged");

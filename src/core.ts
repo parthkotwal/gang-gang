@@ -52,7 +52,8 @@ export class Core {
   onCallSince = new Map<string, number>(); // session_id -> start of the current on-call stretch (renewals keep it)
   leadWaiters = new Map<string, (text: string | null) => void>(); // lead session_id -> Stop-hook long-poll
   /** Things wrong with gang's hookup to the apps (see health.ts), keyed so each shows once. */
-  issues = new Map<string, { key: string; text: string; fix?: string; since: number; agent?: string }>();
+  issues = new Map<string, { key: string; text: string; fix?: string; since: number; agent?: string; team?: string }>();
+  private tripped = new Map<string, number>();
   leadNoticedAt = new Map<string, number>();
   /** When this hub process started (a recent restart can explain a dropped wake). */
   startedAt = now();
@@ -153,7 +154,10 @@ export class Core {
     const recent = this.db.prepare(`SELECT 1 FROM messages WHERE team=? AND from_agent='gang' AND to_agent='human' AND kind='guardrail' AND body=? AND created > ?`)
       .get(team, text, now() - 600_000);
     this.activity(team, "guardrail", HUB, null, text);
-    if (recent) return;
+    // the same guardrail with different wording (other names, counts) is still one alert per 10 minutes
+    const k = `${team}\0${key}`, last = this.tripped.get(k) ?? 0;
+    if (recent || now() - last < 600_000) return;
+    this.tripped.set(k, now());
     this.db.prepare(`INSERT INTO messages (team, from_agent, to_agent, kind, body, created) VALUES (?,?,?,?,?,?)`).run(team, HUB, HUMAN, "guardrail", text, now());
     this.notify(title, text.slice(0, 180));
     this.pokeLead(`guardrail in team ${team}: ${oneLine(text, 160)}`);
@@ -258,6 +262,7 @@ export class Core {
 
   removeAgent(team: string, name: string) {
     this.db.prepare("DELETE FROM agents WHERE team=? AND name=?").run(team, name);
+    for (const [k, i] of this.issues) if (i.agent === name && (i.team ?? team) === team) this.issues.delete(k);
     this.db.prepare("UPDATE claims SET released=? WHERE team=? AND agent=? AND released IS NULL").run(now(), team, name);
     this.activity(team, "remove", HUMAN, name, `removed ${name} from the team`);
   }
@@ -297,11 +302,12 @@ export class Core {
     if (actKind) this.activity(team, actKind, from, to, body, id);
     const m = this.db.prepare("SELECT * FROM messages WHERE id=?").get(id) as unknown as Message & { wake?: any };
     if (from === HUMAN && this.via && to !== "*" && to !== HUMAN && !["fyi", "decision", "finding"].includes(kind)) this.addFollowup(team, to, body, id);
-    // Direct messages wake their recipient (unless fyi/finding/decision). Broadcasts wake everyone only when they come
-    // from the user or ask for something (question/answer/handoff).
-    const wants = opts.wake ?? (to === "*"
-      ? (from === HUMAN && !this.via) || WAKING_KINDS.has(kind)
-      : (from === HUMAN && !this.via) || !QUIET_KINDS.has(kind));
+    // Direct messages wake their recipient (unless fyi/finding/decision). A broadcast wakes the whole team (a turn each)
+    // only when it asks for something (question/answer/handoff/task) from an agent or the lead, or the lead asks with
+    // wake: true. The user's own broadcasts (dashboard, CLI) never wake: they wake agents one by one.
+    const wants = to === "*"
+      ? (from === HUMAN && !this.via ? false : opts.wake ?? WAKING_KINDS.has(kind))
+      : opts.wake ?? ((from === HUMAN && !this.via) || !QUIET_KINDS.has(kind));
     if (wants && kind !== "wake" && to !== HUMAN) {
       if (to === "*") {
         {
@@ -363,6 +369,7 @@ export class Core {
     const held = (method: string, why: string, userNote?: string) => {
       if (!opts.message) this.send(team, from, to, reason, "msg", null, { wake: false });
       this.activity(team, "wake_limited", from, to, why);
+      // tell the user (trip() keeps it to one alert per kind of guardrail per 10 minutes, whatever the wording)
       if (userNote) this.trip(team, method, userNote);
       return { delivered: false, method, note: `Not woken: ${why}. Your note was delivered as a normal message instead.` };
     };
@@ -436,8 +443,8 @@ export class Core {
       pending: `${to} is busy; it sees a notice at its next tool call and will be woken when its turn ends.`,
       waiting: `${to} isn't on call right now; it will act on this when its current session next ends a turn.`,
       notified: from === HUMAN && !this.via
-        ? `${to} is asleep (not listening for wakes), so it can't be resumed from here. Your message is in its inbox: open its thread in ${target.app ?? "its app"} and send anything to resume it.`
-        : `${to} is asleep; the user was notified to wake it. Your message is in its inbox.`,
+        ? `${to} is ${target.status === "idle" ? "off call (its on-call switch is off)" : "asleep (not listening for wakes)"}, so it can't be resumed from here. Your message is in its inbox: open its thread in ${target.app ?? "its app"} and send anything to resume it.`
+        : `${to} is ${target.status === "idle" ? "off call" : "asleep"}; the user was notified to wake it. Your message is in its inbox.`,
     }[method];
     return { delivered: method === "on_call", method, note: limited ?? note };
   }
@@ -475,6 +482,9 @@ export class Core {
       if (nudge) { this.setStatus(a, "working"); return Promise.resolve(nudge); }
     }
     if (this.holdReason(a.team) && !this.pendingWakes(a).some((w) => w.from_agent === HUMAN)) { this.setStatus(a, "asleep"); return Promise.resolve(null); }
+    // wakes whose messages it has already read (at a tool call) need no turn of their own
+    if (this.pendingWakes(a).length && !this.unread(a.team, a.name).length)
+      this.db.prepare("UPDATE wakes SET delivered_at=?, method='read' WHERE team=? AND to_agent=? AND delivered_at IS NULL").run(now(), a.team, a.name);
     // on-call switched off for this agent: end the turn normally (a wake already waiting is still delivered)
     if (!a.wakeable && !this.pendingWakes(a).length) { this.setStatus(a, "idle"); return Promise.resolve(null); }
     const prev = this.waiters.get(sid);
@@ -514,19 +524,15 @@ export class Core {
           // Claude Code killed the wait at its default 10-minute hook limit: this chat still has the old hook settings
           const held = now() - parkedAt;
           if (cur?.runtime === "claude" && held > 9.5 * 60_000 && held < 10.5 * 60_000)
-            this.issues.set(`claude10:${cur.name}`, { key: `claude10:${cur.name}`, agent: cur.name, since: now(),
+            this.issues.set(`claude10:${cur.team}/${cur.name}`, { key: `claude10:${cur.team}/${cur.name}`, agent: cur.name, team: cur.team, since: now(),
               text: `${cur.name}'s Claude chat stopped listening for wakes 10 minutes after its turn (Claude Code's default hook limit).`,
               fix: `Close and reopen ${cur.name}'s chat so it loads gang's on-call hook setting.` });
-          else if (cur?.runtime === "claude" && held >= 10.5 * 60_000) this.issues.delete(`claude10:${cur.name}`);
+          else if (cur?.runtime === "claude" && held >= 10.5 * 60_000) this.issues.delete(`claude10:${cur.team}/${cur.name}`);
         }
         finish(null);
       });
       this.waiters.set(sid, waiter);
-      if (this.pendingWakes(a).length) {
-        if (this.unread(a.team, a.name).length) return this.deliverWake(a, waiter);
-        this.db.prepare("UPDATE wakes SET delivered_at=?, method='read' WHERE team=? AND to_agent=? AND delivered_at IS NULL")
-          .run(now(), a.team, a.name);
-      }
+      if (this.pendingWakes(a).length) return this.deliverWake(a, waiter);
       this.setStatus(a, "on_call");
     });
   }
@@ -747,6 +753,8 @@ export class Core {
       this.onCallSince.delete(sid); // a fresh on-call window starts after this turn
     }
     if (event === "SessionStart") {
+      // a chat that was reopened (not a compaction) has loaded the current hook settings
+      if (p.source !== "compact") this.issues.delete(`claude10:${a.team}/${a.name}`);
       const w = this.waiters.get(sid);
       if (w) { this.waiters.delete(sid); w.resolve(null); }
       // Opening or resuming a chat fires this without any turn running; only a compaction happens mid-turn.
@@ -1061,9 +1069,11 @@ export class Core {
       const r = row(p.ts); r.prompts++;
       if (p.nudge) { r.nudges++; r.nudge_kinds[p.nudge] = (r.nudge_kinds[p.nudge] ?? 0) + 1; }
     }
-    for (const w of this.db.prepare("SELECT created, method FROM wakes WHERE created > ? AND method IS NOT NULL").all(since) as any[]) {
-      const r = row(w.created);
-      if (w.method === "on_call" || w.method === "pending") r.wakes_delivered++; else r.wakes_missed++;
+    // delivered: it reached the agent, on call or when its turn ended, or the agent read it first. Missed: still not
+    // delivered half an hour on (newer ones may yet be).
+    for (const w of this.db.prepare("SELECT created, delivered_at FROM wakes WHERE created > ?").all(since) as any[]) {
+      if (w.delivered_at) row(w.created).wakes_delivered++;
+      else if (w.created < now() - 1800_000) row(w.created).wakes_missed++;
     }
     for (const f of this.db.prepare("SELECT created, nudged, result FROM followups WHERE created > ? AND ask NOT LIKE '(update%'").all(since) as any[]) {
       const r = row(f.created); r.handoffs++;

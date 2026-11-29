@@ -102,6 +102,8 @@ export function refreshHealth(core: Core, tell = true) {
   const found = checkHealth(core);
   const keys = new Set(found.map((i) => i.key));
   for (const k of [...core.issues.keys()]) if (/^(cfg|fmt|ver):/.test(k) && !keys.has(k)) core.issues.delete(k);
+  // an agent's own problem goes once the agent does (removed, or its team deleted)
+  for (const [k, i] of core.issues) if (i.agent && i.team && !core.agent(i.team, i.agent)) core.issues.delete(k);
   for (const i of found) {
     if (core.issues.has(i.key)) continue;
     core.issues.set(i.key, i);
