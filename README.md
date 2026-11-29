@@ -4,6 +4,10 @@
 see each other's work, message and wake each other, split up tasks, agree on decisions, avoid editing the same files, and
 run long jobs. Agents keep running in the apps you already use. gang only observes, routes messages, and nudges.
 
+It's a personal tool: one person, one Mac (macOS only), everything local (the hub listens on 127.0.0.1:7787 and keeps
+its state in `~/.gang`). It never writes into your repos, never takes over your screen, and never answers a permission
+prompt for you.
+
 ## Concepts
 - **Team**: one project's worth of agents. A team has a name and **one or more folders** (a repo, data dirs, a second
   checkout). You can create one from a Codex project, which brings in all of that project's folders. Agents from Claude and
@@ -13,9 +17,14 @@ run long jobs. Agents keep running in the apps you already use. gang only observ
   can tell which window it is.
 - **Agent states**:
   - working
-  - idle · wakeable (Claude) / on call (Codex)
-  - asleep (needs you to open it)
+  - idle · wakeable (Claude) / on call (Codex): finished its turn and waiting for teammates
+  - idle · off call: its on-call switch is off, so teammates can't wake it (type to it in its app)
+  - asleep: not listening for wakes; open its chat and type anything to resume it
   - needs your approval
+  - out of usage, until its plan's limit resets
+- **On-call switch**: each agent card has an "on call" checkbox. Turn it off for a Codex agent you want to type to
+  freely (an on-call Codex chat shows as busy); it then ends each turn normally and teammates' messages wait in its
+  inbox.
 
 ## Agent tools (one MCP server, same for every app)
 - **Team:** `register`, `team`, `inspect`
@@ -25,22 +34,25 @@ run long jobs. Agents keep running in the apps you already use. gang only observ
 - **Decisions:** `decide`, `decisions`. Team-wide; every agent sees them at session start.
 - **File claims:** `claim`, `release`, `claims`. Edits by other agents to claimed files are blocked with a note to
   coordinate first.
-- **Jobs:** `job_start`, `jobs`, `job_logs`, `job_kill`. Jobs run in the background, and the owner is woken when one ends.
+- **Jobs:** `job_start`, `jobs`, `job_logs`, `job_kill`. Jobs run in the background, and the owner is woken when one
+  ends (or only messaged, or not told: `gang run --notify wake|message|none`).
 
 Delivery and waking:
 - Hooks add a short `[gang]` notice at an agent's next tool call. Claude agents are woken by a background `Stop` hook;
-  Codex agents wait "on call" after each turn. Neither spends tokens while waiting.
+  Codex agents wait "on call" after each turn. Waiting costs nothing, apart from Codex's hourly renewal (below).
 - A message to one agent wakes it so it acts on it: right away if it's on call, or as soon as its current turn ends
   (also when it was asleep and you later reopen it). Messages of kind `fyi`, findings and decisions don't wake.
-  A message to everyone never wakes when you send it (wake agents one by one); an agent's broadcast wakes the team only
-  when it's a question, answer or handoff. Several messages to
-  a busy agent become one wake. Wakes are rate-limited (12 per agent per hour) and shown on the dashboard.
+- A message to everyone never wakes when you send it (each woken agent spends a turn; wake them one by one). An
+  agent's or the lead's broadcast wakes the team only when it's a question, answer or handoff.
+- Several messages to a busy agent become one wake. Wakes are rate-limited (12 per agent per hour) and shown on the
+  dashboard.
 - Claude agents stay wakeable for 24 hours after each turn (gang sets the Stop hook's timeout; Claude Code's default
   would end it after 10 minutes).
 - Codex agents stay on call for up to 24 hours after their last real turn (Team settings → Guardrails), so an agent
   you used yesterday afternoon still hears the lead the next morning. Codex ends a wait after about an hour, so gang
-  renews it just before then with a one-line turn ("on call"). Each renewal re-reads the chat's context, mostly from
-  cache; lower the setting to trade that for agents that need you to type to them after a quiet stretch.
+  renews it just before then with a one-line turn ("on call"): about 24 small turns a day per idle Codex agent, each
+  re-reading the chat's context, mostly from cache. Lower the setting, or switch an agent's on-call off, to trade that
+  for agents you have to type to after a quiet stretch.
 - Typing into a Codex chat that's on call works as usual. Codex slips your message into the open turn without telling
   gang, so the hub watches Codex's own log (read-only) for that and lets the turn go on within about a second. Before
   this, the chat sat at "Thinking" until you stopped it and sent again.
@@ -115,7 +127,8 @@ prompt for you.
 | **Pause** (header button or `gang pause`) and **quiet hours** | off |
 
 While paused or in quiet hours, agents finish their current turn but don't go on call, and teammates' wakes become plain
-messages. Your own messages and wakes always work. Every time a guardrail stops something, you get a note in your inbox.
+messages. Your own messages and wakes always work. When a guardrail stops something, you get a note in your inbox and a
+notification (at most one per kind of guardrail per team every 10 minutes, so a busy team doesn't flood you).
 
 ## Use (dashboard)
 1. **New team**: name it and choose folders with the folder picker, a pasted path, or "Start from a Codex project".
@@ -134,8 +147,8 @@ messages. Your own messages and wakes always work. Every time a guardrail stops 
    - **Jobs**: live progress and logs
    - **File claims**: see and release claims
    - **Health**: problems with gang's hookup to your apps, and how often you had to step in each day (typing
-     “continue”, “check your inbox”, “are you done?”, or telling the lead someone finished), plus how many wakes
-     actually reached their agent
+     “continue”, “check your inbox”, “are you done?”, or telling the lead someone finished), how many wakes
+     actually reached their agent, and a snapshot of what gang knew each time you stepped in
 5. **Inbox** (top right): messages addressed to you, plus team findings and decisions. Reply inline. Optional desktop
    notifications.
 6. **N need you** (top bar): everything only you can do, in one list: permission prompts, chats to resume after a
@@ -152,14 +165,30 @@ messages. Your own messages and wakes always work. Every time a guardrail stops 
   transcript formats. Every 30 minutes it checks its hooks are installed with the right settings and that those
   formats still look as expected, and tells you (once) if something broke after an app update. It also flags a Claude
   chat that still drops off call after 10 minutes (it needs reopening to pick up gang's hook setting), and a Codex
-  agent that keeps calling tools while gang hears no hooks from it (Codex skipping hooks whose trust went stale).
+  agent that finishes turns while gang hears no hooks from it (Codex skipping hooks whose trust went stale).
+- **App updates.** After `npm run smoke` passes, gang remembers the Claude Code and Codex versions it passed with. When
+  an agent starts running a newer one (read from its transcript, so the desktop apps count too), the Health tab says
+  so and suggests running it again. It's only a note: nothing runs and no agent is told.
 - **Snapshots when you step in.** Each time you nudge an agent ("check your inbox", "continue", "are you done?",
   "X finished"), gang saves what it knew at that moment to `~/.gang/incidents/`, with its best guess at why: the
   agent wasn't listening and since when, wakes that never arrived, a message that never reached the lead, a recent
   hub restart. `gang incidents` and the Health tab list them; to dig in, ask Claude in this repo to look at them.
 
-The CLI mirrors this: `gang new <team> [folders…]`, `gang teams`, `gang join <name> <role> [--team T] [--existing]`,
-`gang ls`, `gang send`, `gang wake`, `gang inbox`, `gang run --as <agent> -- <cmd>`, `gang jobs`. Run `gang` for help.
+## CLI
+The CLI mirrors the dashboard. Run `gang` for the full list.
+
+| | |
+|---|---|
+| `gang up`, `gang open` | start everything for this folder; open the dashboard |
+| `gang new <team> [folders…]`, `gang teams` | make and list teams |
+| `gang join <name> [role] [--existing]` | print and copy the prompt that makes a session join |
+| `gang ls`, `gang inbox` | agents in this folder's team; messages to you |
+| `gang send <to> <msg…> [--no-wake]`, `gang wake <to>` | message or wake an agent as you |
+| `gang run [--as <agent>] [--notify wake\|message\|none] -- <cmd…>`, `gang jobs` | long jobs tracked by the hub |
+| `gang lead`, `gang lead prompt` | your lead; the one-paste prompt that sets one up |
+| `gang pause`, `gang resume` | stop or allow agent-initiated wakes for a team |
+| `gang doctor`, `gang incidents` | check this Mac's setup; times you had to step in, with gang's guess at why |
+| `gang uninstall` | remove everything gang installed |
 
 ## Uninstall
 `gang uninstall` removes gang's hooks, MCP entries, skill links, login item and PATH link, and leaves your own settings
@@ -179,14 +208,16 @@ and the hub DB stays in `~/.gang/gang.db`.
 - `src/transcripts.ts`: transcript normalizer
 - `src/install.ts`: `gang init` / `gang uninstall`
 - `src/doctor.ts`: requirement checks, Codex hook trust, `gang doctor`
+- `src/versions.ts`: which app versions agents run, and which the smoke test last passed with
 - `src/incidents.ts`: step-in snapshots (`gang incidents`)
 - `scripts/smoke.ts`: the real-app smoke test
 - `web/index.html`: dashboard
 - `docs/`: research, design, spike and live-test results
 
-Tests: `npm test` (unit + end-to-end with real hub, MCP, and hook processes). `npm run smoke` runs the real
-`codex exec` and an interactive `claude` (in a hidden terminal, never on screen) against a throwaway hub and team:
-both join, hand work across, go on call, and get woken by each other's replies. It catches app updates that changed
-hook, MCP or on-call behavior, takes about a minute and a few short turns of real usage. A pass records the Claude
-Code and Codex versions in `~/.gang/smoke-pass.json`; when your agents later run a newer version, the Health tab
-says so and suggests running it again (nothing runs on its own).
+## Tests
+- `npm test` (about 40 s, no real apps, no usage): unit tests, plus end-to-end runs with a real hub, MCP server and
+  hook processes standing in for the apps. Each run uses its own hub on another port and its own temp `~/.gang`.
+- `npm run smoke` (about a minute, a few short turns of real usage): the real `codex exec` and an interactive
+  `claude` (in a hidden terminal, never on screen) join a throwaway team on a separate hub, hand work across, go on
+  call, and get woken by each other's replies. It catches app updates that changed hook, MCP or on-call behavior, so
+  run it when the Health tab says an app updated. A pass records the versions in `~/.gang/smoke-pass.json`.
