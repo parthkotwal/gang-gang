@@ -140,7 +140,7 @@ bugs". That's how gang gets better without you having to remember what happened.
 |---|---|---|
 | An agent has no gang tools | The chat was open before install, or it's a cloud chat (ChatGPT, claude.ai) | Reopen it as a Claude Code / Codex chat on this Mac |
 | A Codex agent never shows "on call" | Its hooks aren't trusted (or the trust went stale after gang changed them) | `gang doctor`; Codex → Settings → Hooks. The Health tab flags a Codex agent that's busy while gang hears nothing from it |
-| Something broke right after a Claude or Codex update | The app changed behavior gang relies on | `npm run smoke` in the gang-gang folder runs the real apps through a handoff and says which step failed |
+| Something broke right after a Claude or Codex update | The app changed behavior gang relies on | `npm run smoke` in the gang-gang folder runs the real apps through a handoff and a wake, and says which step failed. After one pass, the Health tab tells you when Claude Code or Codex updates past the tested version |
 | A Codex chat sits at "Thinking" after you type | Gang didn't notice your message (Codex's log format may have changed) | Stop it and send again; check the Health tab |
 | A Claude agent stops listening 10 minutes after each turn | The chat started before gang set its hook timeout | Close and reopen that chat |
 | An agent shows **working** but isn't | The app closed mid-turn | Fixes itself within a few minutes |

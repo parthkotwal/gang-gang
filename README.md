@@ -184,5 +184,8 @@ and the hub DB stays in `~/.gang/gang.db`.
 - `docs/`: research, design, spike and live-test results
 
 Tests: `npm test` (unit + end-to-end with real hub, MCP, and hook processes). `npm run smoke` runs the real
-`codex` and `claude` CLIs against a throwaway hub and team, to catch app updates that changed hook, MCP or on-call
-behavior. It uses a few short turns of real usage, so run it after app updates.
+`codex exec` and an interactive `claude` (in a hidden terminal, never on screen) against a throwaway hub and team:
+both join, hand work across, go on call, and get woken by each other's replies. It catches app updates that changed
+hook, MCP or on-call behavior, takes about a minute and a few short turns of real usage. A pass records the Claude
+Code and Codex versions in `~/.gang/smoke-pass.json`; when your agents later run a newer version, the Health tab
+says so and suggests running it again (nothing runs on its own).

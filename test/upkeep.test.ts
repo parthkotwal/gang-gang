@@ -12,7 +12,7 @@ const { Core } = await import("../src/core.ts");
 const { openDb } = await import("../src/db.ts");
 const { codexResetAt, claudeResetAt, nudgeKind, rolloutEvents } = await import("../src/limits.ts");
 const { Tailer, scanCodexLimits, reconcileStatus, checkCodexHooks } = await import("../src/watch.ts");
-const { checkHealth } = await import("../src/health.ts");
+const { checkHealth, refreshHealth } = await import("../src/health.ts");
 const { CLAUDE_ON_CALL_S } = await import("../src/install.ts");
 
 function setup() {
@@ -207,6 +207,37 @@ test("health: a long Codex turn (its start far back in the file) isn't mistaken 
   writeFileSync(path, "x".repeat(50_000) + "\n"); // a transcript in some other shape
   assert.ok(checkHealth(core).some((i) => i.key === "fmt:codex-rollout"));
   delete process.env.GANG_CLAUDE_SETTINGS; delete process.env.CODEX_HOME;
+});
+
+test("health: an agent on a Claude Code / Codex version the smoke test hasn't passed with is pointed at `npm run smoke`", () => {
+  const { core, T } = setup();
+  const settings = join(DIR, `settings-ver-${Math.random()}.json`);
+  writeFileSync(settings, "{}");
+  process.env.GANG_CLAUDE_SETTINGS = settings; process.env.CODEX_HOME = join(DIR, "no-codex-3");
+  process.env.GANG_SMOKE_PASS = join(DIR, `smoke-pass-${Math.random()}.json`);
+  const cl = join(DIR, `cl-${Math.random()}.jsonl`);
+  // a "version" inside a tool result on the same line isn't the app's version
+  writeFileSync(cl, JSON.stringify({ type: "user", sessionId: "cl-impl", version: "2.1.330", toolUseResult: { file: { version: "9.9.9" } } }) + "\n");
+  const cx = join(DIR, `cx-${Math.random()}.jsonl`);
+  writeFileSync(cx, JSON.stringify({ timestamp: new Date().toISOString(), type: "session_meta", payload: { cli_version: "0.167.0" } }) + "\n" + rollout(new Date().toISOString(), { type: "task_started" }));
+  core.db.prepare("UPDATE agents SET transcript_path=?, last_seen=? WHERE name='impl-2'").run(cl, Date.now());
+  core.db.prepare("UPDATE agents SET transcript_path=?, last_seen=? WHERE name='reviewer-1'").run(cx, Date.now());
+  const ver = () => checkHealth(core).filter((i) => i.key.startsWith("ver:"));
+  assert.deepEqual(ver(), []); // never passed: no nagging
+  writeFileSync(process.env.GANG_SMOKE_PASS, JSON.stringify({ at: Date.now(), versions: { claude: ["2.1.330"], codex: ["0.160.0"] } }));
+  const found = ver();
+  assert.deepEqual(found.map((i) => i.key), ["ver:codex"]);
+  assert.match(found[0].text, /Codex updated to 0\.167\.0 since .* with 0\.160\.0/);
+  assert.match(found[0].fix ?? "", /npm run smoke/);
+  // it's informational: the Health tab shows it, no agent is told
+  refreshHealth(core);
+  assert.ok(core.issues.has("ver:codex"));
+  assert.equal((core.db.prepare("SELECT COUNT(*) n FROM messages WHERE body LIKE '%updated to%'").get() as any).n, 0);
+  writeFileSync(process.env.GANG_SMOKE_PASS, JSON.stringify({ at: Date.now(), versions: { claude: ["2.1.330"], codex: ["0.160.0", "0.167.0"] } }));
+  refreshHealth(core);
+  assert.ok(!core.issues.has("ver:codex"));
+  delete process.env.GANG_CLAUDE_SETTINGS; delete process.env.CODEX_HOME; delete process.env.GANG_SMOKE_PASS;
+  void T;
 });
 
 test("the dashboard's script parses (a duplicate name once blanked the whole page)", async () => {

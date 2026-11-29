@@ -9,6 +9,7 @@ import { tailFile } from "./jobs.ts";
 import { now } from "./db.ts";
 import { CLAUDE_ON_CALL_S } from "./install.ts";
 import { untrustedCodexHooks } from "./doctor.ts";
+import { readSmokePass, transcriptVersion } from "./versions.ts";
 
 export type Issue = { key: string; text: string; fix?: string; since: number; agent?: string };
 
@@ -81,6 +82,18 @@ export function checkHealth(core: Core): Issue[] {
     if (!shapeOk || !markersOk) add("fmt:codex-rollout", "Gang can't read Codex transcripts the way it expects, so it can't spot usage limits or finished turns.",
       "Codex probably changed its transcript format; tell Claude to update gang's limits.ts.");
   }
+  // App updates: gang leans on app behavior that isn't promised, so say when an agent runs a version the smoke test
+  // hasn't passed with. Only after a first pass (no record, no nagging). Informational: nothing is woken for it.
+  const passed = readSmokePass();
+  if (passed) {
+    const day = new Date(passed.at).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+    for (const [rt, app] of [["claude", "Claude Code"], ["codex", "Codex"]] as const) {
+      const known = new Set(passed.versions[rt] ?? []);
+      const fresh = [...new Set(recent(rt).map((a) => transcriptVersion(rt, a.transcript_path)).filter((v): v is string => !!v && !known.has(v)))];
+      if (fresh.length) add(`ver:${rt}`, `${app} updated to ${fresh.join(", ")} since gang's smoke test last passed (${day}, with ${[...known].join(", ") || "no " + app}). App updates are what usually break gang.`,
+        "Run `npm run smoke` in the gang-gang folder (about a minute and a few short turns of real usage) to check it still works.");
+    }
+  }
   return out;
 }
 
@@ -88,11 +101,11 @@ export function checkHealth(core: Core): Issue[] {
 export function refreshHealth(core: Core, tell = true) {
   const found = checkHealth(core);
   const keys = new Set(found.map((i) => i.key));
-  for (const k of [...core.issues.keys()]) if ((k.startsWith("cfg:") || k.startsWith("fmt:")) && !keys.has(k)) core.issues.delete(k);
+  for (const k of [...core.issues.keys()]) if (/^(cfg|fmt|ver):/.test(k) && !keys.has(k)) core.issues.delete(k);
   for (const i of found) {
     if (core.issues.has(i.key)) continue;
     core.issues.set(i.key, i);
-    if (tell) for (const team of core.teams()) if (core.agents(team.id).length)
+    if (tell && !i.key.startsWith("ver:")) for (const team of core.teams()) if (core.agents(team.id).length)
       core.trip(team.id, `health:${i.key}`, `Gang problem: ${i.text}${i.fix ? ` ${i.fix}` : ""}`, "gang: something's wrong with gang");
   }
   return [...core.issues.values()];
