@@ -8,7 +8,8 @@ import { DatabaseSync } from "node:sqlite";
 process.env.GANG_HOME = mkdtempSync(join(tmpdir(), "gang-test-"));
 const { Core, globMatch, editPaths, inWindow, describeTool } = await import("../src/core.ts");
 const { Jobs } = await import("../src/jobs.ts");
-const { openDb } = await import("../src/db.ts");
+const { openDb, stateOf } = await import("../src/db.ts");
+const acts = (core: any, T: string) => core.db.prepare("SELECT text FROM activity WHERE team=?").all(T) as any[];
 const pathsMod = await import("../src/paths.ts");
 assert.ok(pathsMod.JOBS_DIR.startsWith(process.env.GANG_HOME!), "tests must not touch the real ~/.gang");
 
@@ -421,26 +422,10 @@ test("lead: heads-up ignores the lead's own actions", () => {
   run("brief");
   run("send", { to: "impl", body: "go ahead" });
   run("task_add", { title: "rerun with 8192", owner: "impl" });
-  assert.equal(core.hookEvent("claude", "UserPromptSubmit", { session_id: "s-lead", prompt: "hi" }).context ?? null, null);
-});
-
-test("on-call switch: off → idle after each turn (typing works), still delivers a waiting wake; switching off releases", async () => {
-  const { core, T } = setup();
-  const waiting = core.stopWait("s-impl", 5000, never);
-  assert.equal(core.agent(T, "impl")!.status, "on_call");
-  core.setWakeable(T, "impl", false);
-  assert.equal(await waiting, null, "switching off releases the current on-call wait");
-  assert.equal(core.agent(T, "impl")!.status, "idle");
-  assert.equal(await core.stopWait("s-impl", 5000, never), null, "no on-call while off");
-  assert.equal(core.agent(T, "impl")!.status, "idle");
-  assert.equal(core.wake(T, "planner", "impl", "x").method, "notified", "idle agents can't be resumed remotely");
-  core.hookEvent("codex", "PostToolUse", { session_id: "s-impl", cwd: "/repo" });
-  core.wake(T, "human", "impl", "when you finish, look at #3");
-  assert.match((await core.stopWait("s-impl", 5000, never))!, /look at #3/, "a wake sent while it worked is still delivered at turn end");
-  core.setWakeable(T, "impl", true);
-  const again = core.stopWait("s-impl", 5000, never);
-  assert.equal(core.agent(T, "impl")!.status, "on_call");
-  core.wake(T, "human", "impl", "go"); await again;
+  const c = core.hookEvent("claude", "UserPromptSubmit", { session_id: "s-lead", prompt: "hi" }).context ?? "";
+  assert.doesNotMatch(c, /Since your last look/, "its own actions aren't news");
+  assert.match(c, /Team availability now/, "the first message of a session gets the roster");
+  assert.equal(core.hookEvent("claude", "UserPromptSubmit", { session_id: "s-lead", prompt: "and?" }).context ?? null, null, "unchanged roster isn't repeated");
 });
 
 test("direct messages wake the recipient; fyi, findings, decisions and plain agent broadcasts don't", async () => {
@@ -495,25 +480,102 @@ test("a message to an agent that isn't on call is acted on when its next turn en
   assert.match((await core.stopWait("s-plan", 5000, never))!, /third finding/);
 });
 
-test("codex on-call is renewed before the hook's timeout, until on_call_hours runs out", async () => {
+test("no renewals: a Codex wait listens for its whole window at no cost, then the agent shows offline (logged)", async () => {
   const { core, T } = setup();
-  core.renewMarginMs = 60;
-  const r = await core.stopWait("s-impl", 200, never);
-  assert.match(r!, /on-call renewal/);
-  assert.equal(core.agent(T, "impl")!.status !== "asleep", true);
-  core.updateSettings(T, { on_call_hours: 0 });
-  assert.equal(await core.stopWait("s-impl", 200, never), null, "window used up: goes to sleep");
+  assert.equal(await core.stopWait("s-impl", 200, never), null, "no renewal turn, the wait just ends");
   assert.equal(core.agent(T, "impl")!.status, "asleep");
-  // Claude sessions are never renewed (their wait isn't cut off)
-  assert.equal(await core.stopWait("s-plan", 200, never), null);
+  assert.equal(stateOf(core.agent(T, "impl")!), "offline");
+  assert.ok(acts(core, T).some((x: any) => /listening window ended/.test(x.text)));
 });
 
-test("the Claude Stop hook is installed with a timeout covering the on-call wait (Claude Code's default is 10 min)", async () => {
-  const { claudeHooks, CLAUDE_ON_CALL_S } = await import("../src/install.ts");
+test("states: working / ready / offline / needs you", () => {
+  assert.equal(stateOf({ status: "on_call" }), "ready");
+  assert.equal(stateOf({ status: "working" }), "working");
+  for (const s of ["asleep", "idle", "offline"]) assert.equal(stateOf({ status: s }), "offline");
+  assert.equal(stateOf({ status: "waiting_permission" }), "needs you");
+  assert.equal(stateOf({ status: "on_call", limited_until: Date.now() + 60_000 }), "needs you");
+});
+
+test("a dropped wait (app quit, chat closed) shows offline at once and is logged with how long it listened", async () => {
+  const { core, T } = setup();
+  let cancel = () => {};
+  const w = core.stopWait("s-impl", 60_000, (cb) => { cancel = cb; });
+  assert.equal(stateOf(core.agent(T, "impl")!), "ready");
+  cancel();
+  assert.equal(await w, null);
+  assert.equal(stateOf(core.agent(T, "impl")!), "offline");
+  assert.ok(acts(core, T).some((x: any) => /stopped listening after .*now offline/.test(x.text)));
+});
+
+test("a hook reconnecting after a hub restart doesn't re-settle the turn (no false 'ignored the reminder')", async () => {
+  const { core, T } = setup();
+  const l = core.registerLead({ name: "lead", runtime: "claude", cwd: "/", session_id: "s-lead" });
+  core.approveLead(l.id);
+  core.via = "lead"; core.send(T, "human", "impl", "check the loader"); core.via = null;
+  core.hookEvent("codex", "PostToolUse", { session_id: "s-impl", cwd: "/repo" }); // engaged
+  core.inbox(T, "impl");
+  assert.match((await core.stopWait("s-impl", 5000, never))!, /Before you stop/, "reminded once at its real turn end");
+  // its hook dropped and reconnected (same turn end): no second settle
+  let cancel = () => {};
+  const again = core.stopWait("s-impl", 5000, (cb) => { cancel = cb; }, true);
+  assert.equal(core.agent(T, "impl")!.status, "on_call", "listening again, not nudged or closed out");
+  const f = core.db.prepare("SELECT ready_at FROM followups WHERE agent='impl'").get() as any;
+  assert.equal(f.ready_at, null, "the follow-up is still open");
+  cancel(); await again;
+});
+
+test("self-heal: a delivered wake the agent never starts on shows offline; its messages stay unread, nothing is re-sent", async () => {
+  const { core, T } = setup();
+  core.wakeCheckMs = 30;
+  const w = core.stopWait("s-impl", 5000, never);
+  core.send(T, "planner", "impl", "please rerun");
+  assert.match((await w)!, /woken by planner/);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(stateOf(core.agent(T, "impl")!), "offline");
+  assert.equal(core.unread(T, "impl").length, 1);
+  assert.ok(acts(core, T).some((x: any) => /never started/.test(x.text)));
+  // an agent that did start (read its inbox) is left alone
+  core.hookEvent("codex", "PostToolUse", { session_id: "s-impl", cwd: "/repo" });
+  const w2 = core.stopWait("s-impl", 5000, never);
+  core.send(T, "planner", "impl", "and again");
+  await w2; core.inbox(T, "impl");
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(core.agent(T, "impl")!.status, "working");
+});
+
+test("wakes keep how they were first routed even after the agent reads them itself", async () => {
+  const { core, T } = setup();
+  core.hookEvent("codex", "PostToolUse", { session_id: "s-impl", cwd: "/repo" });
+  core.send(T, "planner", "impl", "please rerun"); // impl is working: pending
+  core.inbox(T, "impl");
+  await core.stopWait("s-impl", 50, never);
+  const wk = core.db.prepare("SELECT method, sent_as FROM wakes WHERE to_agent='impl'").get() as any;
+  assert.equal(wk.method, "read");
+  assert.equal(wk.sent_as, "pending");
+});
+
+test("the lead's roster: states per team, and offline agents with work waiting named once with how to reconnect", async () => {
+  const { core, T } = setup();
+  const w = core.stopWait("s-plan", 5000, never);       // planner ready
+  core.setStatus(core.agent(T, "impl")!, "asleep");      // impl offline...
+  core.send(T, "human", "impl", "look at #3");          // ...with a message waiting
+  const r = core.roster()!;
+  assert.match(r, /ready planner/);
+  assert.match(r, /offline impl/);
+  assert.match(r, /impl \(1 unread\): open codex:\/\/threads\/s-impl and send any message/);
+  assert.match(r, /it stays theirs/);
+  // shown ready but its hook isn't really connected: corrected before listing
+  core.setStatus(core.agent(T, "planner")!, "on_call"); core.waiters.clear();
+  assert.match(core.roster()!, /offline [^\n]*planner/);
+  void w;
+});
+
+test("the Claude Stop hook is installed with a long timeout (Claude Code's default is 10 min)", async () => {
+  const { claudeHooks, CLAUDE_STOP_TIMEOUT_S } = await import("../src/install.ts");
   const stop = claudeHooks().Stop[0].hooks[0] as any;
   assert.equal(stop.async, true);
   assert.equal(stop.asyncRewake, true);
-  assert.ok(stop.timeout >= CLAUDE_ON_CALL_S && CLAUDE_ON_CALL_S >= 24 * 3600, `timeout ${stop.timeout}s`);
+  assert.ok(stop.timeout >= CLAUDE_STOP_TIMEOUT_S && CLAUDE_STOP_TIMEOUT_S >= 7 * 24 * 3600, `timeout ${stop.timeout}s`);
 });
 
 test("smoke test, Nov 28: a team set up as /var/… matches an agent reporting /private/var/… (macOS links), no second team", async () => {
@@ -531,16 +593,6 @@ test("smoke test, Nov 28: a team set up as /var/… matches an agent reporting /
 });
 
 // ---------- review fixes, Nov 28 ----------
-test("on-call off: a wake whose message was already read doesn't park the agent on call", async () => {
-  const { core, T } = setup();
-  core.setWakeable(T, "impl", false);
-  core.send(T, "planner", "impl", "please rerun"); // impl is working: a pending wake
-  core.inbox(T, "impl");                            // ...that it reads at a tool call
-  assert.equal(await core.stopWait("s-impl", 5000, never), null, "ends the turn instead of waiting");
-  assert.equal(core.agent(T, "impl")!.status, "idle");
-  assert.ok(!core.waiters.has("s-impl"));
-});
-
 test("a broadcast from the user never wakes; --notify message jobs only leave a message", async () => {
   const { core, T } = setup();
   const p = core.stopWait("s-plan", 300, never);

@@ -7,7 +7,7 @@ import { join } from "node:path";
 import type { Core } from "./core.ts";
 import { tailFile } from "./jobs.ts";
 import { now } from "./db.ts";
-import { CLAUDE_ON_CALL_S } from "./install.ts";
+import { CLAUDE_STOP_TIMEOUT_S, CODEX_STOP_TIMEOUT_S } from "./install.ts";
 import { untrustedCodexHooks } from "./doctor.ts";
 import { readSmokePass, transcriptVersion } from "./versions.ts";
 
@@ -35,9 +35,9 @@ export function checkHealth(core: Core): Issue[] {
     const cfg = readJson(claudePath);
     const stop = hooksFor(cfg, "Stop")[0];
     if (!cfg || !stop) add("cfg:claude-stop", "Gang's Claude Stop hook is missing, so Claude agents can't be woken or followed up.", reinstall);
-    else if (!(Number(stop.timeout) >= CLAUDE_ON_CALL_S)) add("cfg:claude-timeout", Number(stop.timeout) > 600
-      ? `Gang's Claude Stop hook keeps agents on call for only ${Math.round(Number(stop.timeout) / 3600)} h, less than gang expects.`
-      : "Gang's Claude Stop hook has no long timeout, so Claude Code ends each agent's on-call wait after 10 minutes.", reinstall);
+    else if (!(Number(stop.timeout) >= CLAUDE_STOP_TIMEOUT_S)) add("cfg:claude-timeout", Number(stop.timeout) > 600
+      ? `Gang's Claude Stop hook lets agents listen for only ${Math.round(Number(stop.timeout) / 3600)} h after a turn, less than gang expects.`
+      : "Gang's Claude Stop hook has no long timeout, so Claude Code stops agents listening 10 minutes after each turn.", reinstall);
     if (cfg && !hooksFor(cfg, "StopFailure").length) add("cfg:claude-stopfailure", "Gang doesn't hear when a Claude agent's turn dies on a usage limit or API error.", reinstall);
     if (cfg && !hooksFor(cfg, "PostToolUse").length) add("cfg:claude-hooks", "Gang's Claude hooks are incomplete (no PostToolUse).", reinstall);
   }
@@ -46,7 +46,10 @@ export function checkHealth(core: Core): Issue[] {
   if (recent("codex").length || existsSync(codexHooks)) {
     const cfg = readJson(codexHooks);
     const stop = hooksFor(cfg, "Stop")[0];
-    if (!cfg || !stop) add("cfg:codex-stop", "Gang's Codex Stop hook is missing, so Codex agents can't stay on call.", reinstall);
+    if (!cfg || !stop) add("cfg:codex-stop", "Gang's Codex Stop hook is missing, so Codex agents can't be reached after a turn.", reinstall);
+    else if (!(Number(stop.timeout) >= CODEX_STOP_TIMEOUT_S)) add("cfg:codex-timeout",
+      `Gang's Codex Stop hook lets agents listen for only ${Math.max(1, Math.round(Number(stop.timeout) / 3600))} h after a turn, so they go offline after that.`,
+      reinstall + " Then re-trust gang's Stop hook in Codex Settings → Hooks.");
     if (cfg && !hooksFor(cfg, "UserPromptSubmit").length) add("cfg:codex-hooks", "Gang's Codex hooks are incomplete (no UserPromptSubmit).", reinstall);
     const untrusted = cfg ? untrustedCodexHooks(codexHome) : null;
     if (untrusted?.length) add("cfg:codex-untrusted", `Codex hasn't been told to trust gang's ${untrusted.join(", ")} hook${untrusted.length > 1 ? "s" : ""}, so it skips them and Codex agents can't be woken or followed.`,
@@ -70,11 +73,11 @@ export function checkHealth(core: Core): Issue[] {
     } catch { shape = false; }
     const typed = Number((core.db.prepare(`SELECT COUNT(*) n FROM prompts p JOIN agents a ON a.team=p.team AND a.name=p.agent
       WHERE a.runtime='codex' AND p.ts > ?`).get(t - 14 * 86_400_000) as any).n);
-    if (!shape || (steers === 0 && typed >= 15)) add("fmt:codex-logs", "Gang can't find your messages in Codex's log anymore, so typing into an on-call Codex chat may hang at “Thinking” again.",
+    if (!shape || (steers === 0 && typed >= 15)) add("fmt:codex-logs", "Gang can't find your messages in Codex's log anymore, so typing into a listening Codex chat may hang at “Thinking” again.",
       "Codex probably changed its log format; tell Claude to update gang's watchCodexSteers.");
   }
   // Codex transcripts: where gang reads usage limits and whether a turn is still running. One turn can span hours
-  // (on-call renewals continue it), so the turn markers may be far back: check structure in the tail, markers deeper.
+  // (a wake continues it), so the turn markers may be far back: check structure in the tail, markers deeper.
   const files = codexActive.map((a) => a.transcript_path).filter((p): p is string => !!p && existsSync(p));
   if (files.length) {
     const shapeOk = files.every((p) => { const tail = tailFile(p, 200_000); return tail.length < 20_000 || tail.includes('"type":"event_msg"'); });

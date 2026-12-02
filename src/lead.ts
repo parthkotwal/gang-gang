@@ -5,7 +5,7 @@ import type { Core } from "./core.ts";
 import { HUMAN, oneLine } from "./core.ts";
 import type { Jobs } from "./jobs.ts";
 import type { Agent, Lead, Message } from "./db.ts";
-import { now } from "./db.ts";
+import { stateOf, now } from "./db.ts";
 
 export const LEAD_ACTIONS = [
   "help", "register", "status", "brief", "teams", "inspect", "transcript", "activity", "thread", "inbox", "read",
@@ -52,7 +52,7 @@ export function leadAction(core: Core, jobs: Jobs, deps: { inspectAgent: Functio
   const ago = (t: number) => { const s = Math.round((now() - t) / 1000); return s < 90 ? `${s}s ago` : s < 5400 ? `${Math.round(s / 60)}m ago` : `${(s / 3600).toFixed(1)}h ago`; };
   const agentLine = (x: Agent) => {
     const appr = x.approval ? ` ⚠ waiting for user approval: ${clip(JSON.parse(x.approval).detail, 80)}` : "";
-    return `${x.name} (${x.role}, ${x.app ?? x.runtime}${x.title ? ` “${clip(x.title, 40)}”` : ""}) ${x.status}${x.status_text ? ` — ${clip(x.status_text, 90)}` : ""}` +
+    return `${x.name} (${x.role}, ${x.app ?? x.runtime}${x.title ? ` “${clip(x.title, 40)}”` : ""}) ${stateOf(x)}${x.status_text ? ` — ${clip(x.status_text, 90)}` : ""}` +
       `${core.unread(x.team, x.name).length ? ` [${core.unread(x.team, x.name).length} unread]` : ""}${appr}`;
   };
   const msgLine = (m: Message & { via?: string | null }, full = false) =>

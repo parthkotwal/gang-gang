@@ -16,10 +16,9 @@ const HOME = mkdtempSync(join(tmpdir(), "gang-scn-"));
 const WORK = realpathSync(mkdtempSync(join(tmpdir(), "gang-scn-repo-")));
 const PORT = "7795";
 const URL = `http://127.0.0.1:${PORT}`;
-// The hub renews a Codex on-call wait this long before the hook's deadline (production: 90 s before ~58 min).
 // A stand-in for Codex's own log DB (~/.codex/logs_2.sqlite), where a message typed into an open turn shows up.
 const CODEX_LOGS = join(HOME, "codex-logs.sqlite");
-const env = { ...process.env, GANG_HOME: HOME, GANG_PORT: PORT, GANG_NO_NOTIFY: "1", GANG_RENEW_MARGIN_MS: "500",
+const env = { ...process.env, GANG_HOME: HOME, GANG_PORT: PORT, GANG_NO_NOTIFY: "1",
   GANG_CODEX_LOGS: CODEX_LOGS, GANG_STEER_POLL_MS: "100", GANG_WATCH_MS: "150", GANG_WATCH_FIRST_MS: "100", GANG_LEAD_BATCH_MS: "200",
   GANG_CLAUDE_SETTINGS: join(HOME, "claude-settings.json"), CODEX_HOME: join(HOME, "codex-home") } as Record<string, string>;
 let daemon: ChildProcess;
@@ -114,7 +113,7 @@ after(async () => {
 test("#40–46: a plain `send` (no kind) to an on-call teammate wakes it", async () => {
   const { pending } = await stop("cx-plan", 0); await onCall("planner-1");
   const s = await as("cx-impl", "send", { to: "planner-1", body: "Prerequisite audit: no Docker daemon, no gcloud CLI, no EVALS_WORLD_IMAGE" });
-  assert.match(s.note, /woken/, `sender is told the recipient was woken (got: ${s.note})`);
+  assert.match(s.note, /ready and is on it/, `sender is told the recipient was woken (got: ${s.note})`);
   const r = await pending;
   assert.match(reason(r)!, /woken by impl-1[\s\S]*Docker daemon/, "planner's Codex thread resumes with impl-1's message");
   await drain("cx-plan");
@@ -159,14 +158,12 @@ test("#47/48: explorer's mapping sent while impl was mid-turn is delivered when 
 });
 
 test("#50/51: your question to an asleep agent is acted on as soon as you reopen it — no second 'check your inbox' needed", async () => {
-  // explorer's on-call window ran out (on_call_hours 0 → no renewal) → asleep
-  await post("/api/teams/settings", { settings: { on_call_hours: 0 } });
+  // explorer's wait ended (a 1.5 s hook window stands in for the app ending it) → offline, no renewal turn
   const { result: expired } = await stop("cx-exp", 4000, 1500);
   assert.ok(expired && !expired.out, "window ended without a continuation");
   assert.equal(await status("explorer-1"), "asleep");
-  await post("/api/teams/settings", { settings: { on_call_hours: 8 } });
   const s = await post("/api/send", { to: "explorer-1", body: "Please do a narrow read-only follow-up on the two live-run unknowns", kind: "question" });
-  assert.match(JSON.stringify(s), /asleep|isn't on call|open/i, "you're told it's asleep");
+  assert.match(JSON.stringify(s), /offline[\s\S]*open/i, "you're told it's offline and how to reconnect it");
   // you type anything into its Codex thread; it answers that and ends its turn
   await prompt("cx-exp", "hey");
   const { result } = await stop("cx-exp", 3000);
@@ -202,49 +199,29 @@ test("a plain fyi to one teammate does not wake it", async () => {
   await post("/api/wake", { to: "planner-1", reason: "cleanup" }); await pending; await drain("cx-plan");
 });
 
-test("'agents fall asleep after ~1 h': Codex on-call is renewed with a one-line turn, then a real message still wakes it", async () => {
-  // hook window 1.5 s stands in for Codex's ~1 h; the hub renews 0.5 s before it ends
+test("no renewal turns: a Codex wait listens for its whole window, then the agent is offline until its next turn", async () => {
   const before = (await state()).agents.find((a: any) => a.name === "impl-1").auto_turns;
   const first = await stop("cx-impl", 4000, 1500);
-  assert.match(reason(first.result)!, /on-call renewal/, "renewed instead of falling asleep");
-  assert.ok(first.result!.ms < 1500, "renewed before the hook's own deadline");
-  // the agent replies "on call" and its turn ends again → back on call
-  const second = await stop("cx-impl", 0, 1500);
+  assert.ok(first.result && !first.result.out, "the wait just ends: no one-line renewal turn");
+  assert.equal(await status("impl-1"), "asleep");
+  // its next turn end listens again, and a real message reaches it
+  const second = await stop("cx-impl", 0, 10_000);
   await onCall("impl-1");
   await as("cx-plan", "send", { to: "impl-1", body: "Assigned you task #5: run the live marketplace workload" });
   assert.match(reason(await second.pending)!, /task #5/);
   const after = (await state()).agents.find((a: any) => a.name === "impl-1").auto_turns;
-  assert.equal(after, before + 1, "renewals don't use up the autonomy budget; only the real wake counts");
+  assert.equal(after, before + 1, "only the real wake counts toward the autonomy budget");
   await drain("cx-impl");
 });
 
-test("renewals stop after on_call_hours since the last real turn (renewals don't extend it)", async () => {
-  await post("/api/teams/settings", { settings: { on_call_hours: 2.5 / 3600 } }); // 2.5 s
-  await prompt("cx-rev", "review"); // a real turn starts the window
-  let renewals = 0, last: any;
-  for (let k = 0; k < 6; k++) {
-    last = (await stop("cx-rev", 4000, 1500)).result;
-    if (!reason(last)) break;
-    renewals++;
-  }
-  assert.ok(renewals >= 1 && renewals <= 3, `renewed ${renewals}x within the window, then stopped`);
-  assert.equal(await status("reviewer-1"), "asleep");
-  await post("/api/teams/settings", { settings: { on_call_hours: 8 } });
-});
-
-test("no renewals while the team is paused, or when you switched the agent's on-call off", async () => {
-  await post("/api/agent/wakeable", { name: "explorer-1", on: false });
-  const off = await stop("cx-exp", 4000, 1500);
-  assert.ok(off.result && !off.result.out, "on-call off: the turn just ends");
-  assert.equal(await status("explorer-1"), "idle");
-  await post("/api/agent/wakeable", { name: "explorer-1", on: true });
+test("while the team is paused, a turn just ends (no one listens for wakes)", async () => {
   await post("/api/teams/settings", { settings: { paused: true } });
   const paused = await stop("cx-exp", 4000, 1500);
   assert.ok(paused.result && !paused.result.out);
   await post("/api/teams/settings", { settings: { paused: false } });
 });
 
-test("Claude agents are never sent renewals (their wake-up hook isn't cut off)", async () => {
+test("a Claude agent's wait isn't cut off at Codex's old window, and a message wakes it", async () => {
   const p = hook("claude", "Stop", { session_id: "cl-notes" }, 1500);
   const r = await Promise.race([p, sleep(2500).then(() => null)]);
   assert.equal(r, null, "still waiting after Codex's window would have ended");
@@ -486,27 +463,25 @@ test("Nov 16 13:37 bug: re-asking an agent with a days-old open follow-up still 
   await onCall("planner-1"); await post("/api/wake", { to: "planner-1", reason: "cleanup" }); await s.pending; await drain("cx-plan");
 });
 
-test("the lead's on-call is renewed while it waits on delegated work, and you can release it to type", async () => {
+test("the lead listens while it waits on delegated work (no renewal turns), and you can release it to type", async () => {
   await setupLead();
   await freshLeadTurn("delegate something long");
   await leadDo({ action: "send", team: "Evals", to: "reviewer-1", body: "Full review of PR 524, take your time" });
-  const r = await leadStop(4000, 1500);
-  assert.match(reason(r.result)!, /renewal[\s\S]*reviewer-1/, "renewed (not dropped) while waiting on reviewer-1");
-  const again = await leadStop(0, 1500);
+  const again = await leadStop(0, 30_000);
   await sleep(200);
   assert.equal((await state()).leads.find((x: any) => x.id === LEAD).waiting, true);
   const rel = await post("/api/lead/release", { id: LEAD });
   assert.equal(rel.ok, true);
   const out = await again.pending;
   assert.ok(!out.out, "released: the lead's turn ends so you can type");
-  // nothing delegated → no renewal, the turn just ends
+  // nothing delegated → nothing to wait for, the turn just ends
   await prompt("cx-rev", "(woken)"); await toolUse("cx-rev"); await drain("cx-rev");
   await as("cx-rev", "send", { to: "human", body: "Review done: no findings" });
   const s = await stop("cx-rev", 0); await onCall("reviewer-1");
   await idleAll();
   await leadDo({ action: "brief" });
   const idle = await leadStop(4000, 1500);
-  assert.ok(idle.result && !idle.result.out, "nothing out → no renewal");
+  assert.ok(idle.result && !idle.result.out, "nothing out → the turn ends");
   await post("/api/wake", { to: "reviewer-1", reason: "cleanup" }); await s.pending; await drain("cx-rev");
 });
 

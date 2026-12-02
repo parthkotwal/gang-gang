@@ -1,7 +1,7 @@
 // Smoke test against the REAL apps: a real `codex exec` and a real interactive `claude` (in a hidden pseudo-terminal,
-// never on your screen) join a throwaway team on a separate hub, hand work across, go on call, get woken by each
+// never on your screen) join a throwaway team on a separate hub, hand work across, listen, get woken by each
 // other's replies, and report back. The unit tests fake the apps; this catches an app update that changed
-// how hooks, MCP or on-call behave. It uses a little real usage (a few short turns), so run it after app updates:
+// how hooks, MCP or waiting behave. It uses a little real usage (a few short turns), so run it after app updates:
 //
 //   npm run smoke            (about 2–5 minutes)
 //
@@ -113,7 +113,7 @@ async function main() {
   const team = (await api("/api/teams/create", { name: "smoke", folders: [DIR] })).id;
   pass(`test hub up on :${PORT}, team "smoke"`);
 
-  // 2. Codex joins and goes on call
+  // 2. Codex joins and becomes ready
   const codexPrompt = "You are impl-1 on a gang team (a hub for coordinating coding agents). Call the gang `register` tool with " +
     "name \"impl-1\" and role \"implementer\". Then end your turn by replying with just: ready. " +
     "Later, gang will hand you messages from teammates; do exactly what they ask, using the gang tools to reply.";
@@ -143,12 +143,12 @@ async function main() {
   }
   if (!joined || joined === "stop") { fail("Codex (codex exec) never registered as impl-1 — gang's MCP tools didn't load or reach the hub"); codex?.save(); return; }
   pass("Codex registered through gang's MCP tools");
-  const onCall = await until("codex on call", 180_000, async () => { const a = await agent(team, "impl-1"); return a?.status === "on_call" ? a : null; });
-  if (onCall) pass("Codex went on call after its turn (Stop hook reached the hub)");
-  else { const a = await agent(team, "impl-1"); fail(`Codex never went on call (status ${a?.status}): its Stop hook isn't reaching the hub — untrusted hooks, or Codex changed`); }
+  const onCall = await until("codex ready", 180_000, async () => { const a = await agent(team, "impl-1"); return a?.status === "on_call" ? a : null; });
+  if (onCall) pass("Codex became ready after its turn (Stop hook reached the hub)");
+  else { const a = await agent(team, "impl-1"); fail(`Codex never became ready (status ${a?.status}): its Stop hook isn't reaching the hub — untrusted hooks, or Codex changed`); }
   if (codex.exitedAt()) info("codex exec exited on its own after its first turn");
 
-  // 3. Claude joins in an interactive session (the way you use it), hands Codex work and goes on call
+  // 3. Claude joins in an interactive session (the way you use it), hands Codex work and becomes ready
   const claudePrompt = "You are planner-1 on a gang team. 1) Call the gang `register` tool with name \"planner-1\" and role \"planner\". " +
     "2) Call the gang `send` tool to impl-1 with kind \"handoff\" and body: \"Create a file named hello.txt in the repo root containing " +
     "exactly the word gang, then use the gang send tool to tell planner-1 (kind answer) the single word: done.\" 3) End your turn. " +
@@ -167,12 +167,12 @@ async function main() {
   else fail(`Claude never registered as planner-1${claude.exited() ? " (it exited)" : ""}: ${claude.screen().trim().slice(-200)}`);
   if (plannerOk && !plannerOk.session_id) fail("Claude's session was never bound (its PostToolUse hook didn't reach the hub)");
   if (plannerOk) {
-    const waiting = await until("claude on call", 180_000, async () => (await agent(team, "planner-1"))?.status === "on_call");
-    if (waiting) pass("Claude went on call after its turn (its async Stop hook is waiting at the hub)");
-    else fail(`Claude never went on call (status ${(await agent(team, "planner-1"))?.status}): its Stop hook isn't reaching the hub, or isn't async any more`);
+    const waiting = await until("claude ready", 180_000, async () => (await agent(team, "planner-1"))?.status === "on_call");
+    if (waiting) pass("Claude became ready after its turn (its async Stop hook is waiting at the hub)");
+    else fail(`Claude never became ready (status ${(await agent(team, "planner-1"))?.status}): its Stop hook isn't reaching the hub, or isn't async any more`);
   }
 
-  // 4. Codex is woken on call and does the work
+  // 4. Codex is woken while ready and does the work
   // without a working Claude, hand off as the user instead, so the Codex half is still tested end to end
   const from = plannerOk ? "planner-1" : "human";
   if (!plannerOk && onCall) {
@@ -183,27 +183,27 @@ async function main() {
   const handoff = (await api(`/api/state?team=${team}`)).messages?.find?.((m: any) => m.from_agent === from && m.to_agent === "impl-1");
   if (onCall) {
     const file = await until("hello.txt", 300_000, async () => existsSync(join(DIR, "hello.txt")) && readFileSync(join(DIR, "hello.txt"), "utf8"));
-    if (file && file.trim() === "gang") pass("the handoff woke Codex while on call, and it did the work (hello.txt)");
+    if (file && file.trim() === "gang") pass("the handoff woke Codex while it was ready, and it did the work (hello.txt)");
     else if (file) fail(`Codex wrote hello.txt but with ${JSON.stringify(file.slice(0, 40))}`);
     else fail(`Codex never acted on the handoff${handoff ? "" : " (the handoff message wasn't found either)"}`);
     const answer = await until("answer", 120_000, async () => ((await api(`/api/state?team=${team}`)).messages ?? [])
       .find((m: any) => m.from_agent === "impl-1" && m.to_agent === from));
     if (answer) pass(`Codex reported back to ${from} through gang`);
     else fail(`Codex didn't report back to ${from}`);
-    const back = await until("on call again", 120_000, async () => (await agent(team, "impl-1"))?.status === "on_call");
-    if (back) pass("Codex went back on call after the woken turn");
-    else fail("Codex didn't go back on call after the woken turn");
+    const back = await until("ready again", 120_000, async () => (await agent(team, "impl-1"))?.status === "on_call");
+    if (back) pass("Codex was ready again after the woken turn");
+    else fail("Codex wasn't ready again after the woken turn");
   }
-  // 5. Codex's reply wakes the idle Claude session, which acts on it and goes back on call
+  // 5. Codex's reply wakes the idle Claude session, which acts on it and becomes ready again
   if (plannerOk && onCall) {
     const got = await until("claude woken", 240_000, async () => ((await api(`/api/state?team=${team}`)).messages ?? [])
       .find((m: any) => m.from_agent === "planner-1" && m.to_agent === "human"));
     if (got) pass("Codex's reply woke the idle Claude session and it acted on it (Stop hook wake)");
     else fail("Codex's reply never woke Claude: the wake didn't come back through its Stop hook" + (claude.stuck() ? ` (stuck at: ${claude.stuck()})` : ""));
     if (got) {
-      const back = await until("claude on call again", 180_000, async () => (await agent(team, "planner-1"))?.status === "on_call");
-      if (back) pass("Claude went back on call after the woken turn");
-      else fail("Claude didn't go back on call after the woken turn");
+      const back = await until("claude ready again", 180_000, async () => (await agent(team, "planner-1"))?.status === "on_call");
+      if (back) pass("Claude was ready again after the woken turn");
+      else fail("Claude wasn't ready again after the woken turn");
     }
   }
   if (plannerOk) await api("/api/agent/release", { team, name: "planner-1" });
@@ -215,7 +215,7 @@ async function main() {
     const exitedFast = await Promise.race([codex.done.then(() => true), sleep(90_000).then(() => false)]);
     if (exitedFast) pass("releasing impl-1 ended its wait and codex exec exited");
     else fail(`codex exec didn't exit after release (release said ${JSON.stringify(r)}) — a joined one-shot run stays held for up to an hour`);
-    info("note: a `codex exec` run that joins a team stays open, on call, until it's released or its on-call window ends");
+    info("note: a `codex exec` run that joins a team stays open, listening, until it's released or its wait ends");
   }
 
   // 7. gang's own health checks, as seen by this hub

@@ -13,7 +13,7 @@ const { openDb } = await import("../src/db.ts");
 const { codexResetAt, claudeResetAt, nudgeKind, rolloutEvents } = await import("../src/limits.ts");
 const { Tailer, scanCodexLimits, reconcileStatus, checkCodexHooks } = await import("../src/watch.ts");
 const { checkHealth, refreshHealth } = await import("../src/health.ts");
-const { CLAUDE_ON_CALL_S } = await import("../src/install.ts");
+const { CLAUDE_STOP_TIMEOUT_S } = await import("../src/install.ts");
 
 function setup() {
   const notes: string[] = [];
@@ -141,7 +141,7 @@ test("health: a missing hook timeout or StopFailure hook is reported with the fi
   full.hooks.Stop[0].hooks[0] = { ...full.hooks.Stop[0].hooks[0], timeout: 28800 } as any;
   writeFileSync(settings, JSON.stringify(full));
   assert.match(checkHealth(core).find((i) => i.key === "cfg:claude-timeout")?.text ?? "", /only 8 h/);
-  full.hooks.Stop[0].hooks[0] = { ...full.hooks.Stop[0].hooks[0], timeout: CLAUDE_ON_CALL_S } as any;
+  full.hooks.Stop[0].hooks[0] = { ...full.hooks.Stop[0].hooks[0], timeout: CLAUDE_STOP_TIMEOUT_S } as any;
   writeFileSync(settings, JSON.stringify(full));
   assert.deepEqual(checkHealth(core).map((i) => i.key), []);
   delete process.env.GANG_CLAUDE_SETTINGS; delete process.env.CODEX_HOME;
@@ -309,7 +309,7 @@ test("a relay to the lead (“researcher 1 finished”) snapshot names the agent
   const [inc] = listIncidents(core.incidentsDir);
   assert.equal(inc.kind, "relay");
   assert.ok(inc.suspects.some((s) => /impl-2 messaged you .*no record of passing it to the lead/.test(s)), inc.suspects.join("\n"));
-  assert.ok(inc.suspects.some((s) => /lead wasn't on call/.test(s)));
+  assert.ok(inc.suspects.some((s) => /lead wasn't listening/.test(s)));
 });
 
 test("a Codex agent calling tools while gang hears no hooks from it is flagged (Codex skipping untrusted hooks); a hook clears it", () => {

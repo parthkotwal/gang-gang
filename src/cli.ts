@@ -18,7 +18,7 @@ const HELP = `GANG GANG! — a cross-agent hub for your Claude Code and Codex se
                              print + copy the prompt that makes a session join a team
                              (--existing: for a session that already has work in it)
   gang ls                    list agents in this folder's team
-  gang send <to> <msg…> [--no-wake]  message an agent as you, waking it if it's on call ('*' = everyone, no wake)
+  gang send <to> <msg…> [--no-wake]  message an agent as you, waking it if it's ready ('*' = everyone, no wake)
   gang wake <to> [reason…]   wake an agent
   gang inbox                 messages agents sent you
   gang run [--as <agent>] [--name <n>] [--notify wake|message|none] -- <cmd…>

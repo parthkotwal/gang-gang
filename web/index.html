@@ -262,10 +262,12 @@ async function api(path, body) {
 const agentByName = (n) => S?.agents.find((a) => a.name === n);
 const STATUS = {
   working: (a) => ["Working", "s-working", "Running a turn right now."],
-  on_call: (a) => a.runtime === "codex" ? ["On call", "s-on_call", "Finished its turn and is waiting for teammates. Codex shows this thread as busy (“gang: on call”); a teammate's wake resumes it instantly."] : ["Idle · wakeable", "s-on_call", "Finished its turn. A teammate's wake resumes it instantly."],
-  idle: () => ["Idle · off call", "s-asleep", "Finished its turn. On-call is off for this agent, so teammates can't wake it. Type to it in its app, or message it from here."],
-  asleep: () => ["Asleep", "s-asleep", "Not listening for wakes. Messages wait in its inbox; open its thread and type anything to resume it."],
-  waiting_permission: () => ["Needs your approval", "s-waiting_permission", "Waiting on a permission prompt in its app."],
+  on_call: (a) => ["Ready", "s-on_call", a.runtime === "codex"
+    ? "Listening for teammates at no cost; a message starts it instantly. Codex shows the thread as busy (“gang: ready”) while it listens."
+    : "Listening for teammates at no cost; a message starts it instantly."],
+  idle: () => ["Offline", "s-asleep", "Not listening. Messages wait in its inbox; open its chat and send any message to reconnect it."],
+  asleep: () => ["Offline", "s-asleep", "Not listening (its app ended the wait). Messages wait in its inbox; open its chat and send any message to reconnect it."],
+  waiting_permission: () => ["Needs you", "s-waiting_permission", "Waiting on a permission prompt in its app."],
   offline: () => ["Offline", "s-offline", ""],
 };
 function appLabel(a) { return a.app || (a.runtime === "codex" ? "Codex" : a.runtime === "claude" ? "Claude Code" : a.runtime); }
@@ -357,13 +359,13 @@ function render(force) {
   const paused = !!S.settings?.paused;
   $("pauseBtn").textContent = paused ? "▶ Resume team" : "⏸ Pause team";
   $("holdbar").hidden = !S.hold;
-  if (S.hold) setHtml($("holdbar"), `<span><b>On hold:</b> ${esc(S.hold)}. Agents finish their current turn, but nobody goes on call and teammate wakes become plain messages. Your own messages and wakes still work.</span>${paused ? ` <button class="small" onclick="setPaused(false)">Resume</button>` : ` <button class="small" onclick="openTeamSettings()">Change quiet hours</button>`}`);
+  if (S.hold) setHtml($("holdbar"), `<span><b>On hold:</b> ${esc(S.hold)}. Agents finish their current turn, but stop listening, and teammate wakes become plain messages. Your own messages and wakes still work.</span>${paused ? ` <button class="small" onclick="setPaused(false)">Resume</button>` : ` <button class="small" onclick="openTeamSettings()">Change quiet hours</button>`}`);
   // lead
   const pendingLead = S.leads.filter((l) => l.status === "pending").at(-1);
   const lead = S.leads.find((l) => l.status === "approved");
   const nPending = S.leads.filter((l) => l.status === "pending").length;
   $("leadbar").hidden = !pendingLead && !lead?.waiting;
-  if (!pendingLead && lead?.waiting) setHtml($("leadbar"), `<span>Your lead <b>${esc(lead.name)}</b> is on call${lead.waiting_on?.length ? `, waiting to hear back from ${lead.waiting_on.map(esc).join(", ")}` : ""}. ` +
+  if (!pendingLead && lead?.waiting) setHtml($("leadbar"), `<span>Your lead <b>${esc(lead.name)}</b> is listening${lead.waiting_on?.length ? `, waiting to hear back from ${lead.waiting_on.map(esc).join(", ")}` : ""}. ` +
     `You can still type to it; it reads your message right away.</span>` +
     `${lead.runtime === "codex" ? ` <button class="small" onclick="releaseLead('${lead.id}')">Stop waiting</button>` : ""}`);
   if (pendingLead) setHtml($("leadbar"), `<span><b>${esc(pendingLead.name)}</b> wants to be your lead${leadWhere(pendingLead)}. Once approved it can see every team and act as you (messages, wakes, tasks, decisions, pause).` +
@@ -454,7 +456,7 @@ function agentCard(a) {
     </div>
     ${a.approval ? `<div class="approval"><b>Waiting for your approval</b> · ${ago(a.approval.at)}<br>${esc(a.approval.detail)}<div class="faint">Approve or deny it in ${esc(appLabel(a))}${a.title ? ` → “${esc(a.title)}”` : ""}.</div></div>` : ""}
     <div class="focus">${a.status_text ? esc(a.status_text) : `<span class="faint">No status posted yet</span>`}</div>
-    ${a.status === "on_call" && a.runtime === "codex" ? `<div class="small muted" style="margin:4px 0">Codex shows this thread as busy while it's on call, and anything you type there waits. <button class="small" onclick="releaseAgent('${esc(a.name)}')">Let me type to it</button></div>` : ""}
+    ${a.status === "on_call" && a.runtime === "codex" ? `<div class="small muted" style="margin:4px 0">Codex shows this thread as busy while it listens; typing there still reaches it. <button class="small" onclick="releaseAgent('${esc(a.name)}')">Let me type to it</button></div>` : ""}
     <div class="facts">
       ${a.unread ? `<span class="hot">${a.unread} unread</span>` : ""}
       ${tasks.length ? `<span>${tasks.length} task${tasks.length > 1 ? "s" : ""}</span>` : ""}
@@ -469,7 +471,6 @@ function agentCard(a) {
       <button class="small" onclick="composeTo('${esc(a.name)}')">Message</button>
       <button class="small" onclick="wakeAgent('${esc(a.name)}')">Wake</button>
       <span class="grow"></span>
-      <label class="small muted row" style="gap:4px" title="On: after each turn it waits on call so teammates can wake it (Codex shows the thread as busy meanwhile). Off: it goes idle, so you can type to it freely, but teammates can't wake it."><input type="checkbox" ${a.wakeable ? "checked" : ""} onchange="setWakeable('${esc(a.name)}', this.checked)"> on call</label>
       <button class="small ghost" onclick="removeAgent('${esc(a.name)}')" title="Remove from team (the session keeps running)">Remove</button>
     </div></div>`;
 }
@@ -485,7 +486,7 @@ function overviewHtml() {
           <select id="cTo">${["*", ...S.agents.map((a) => a.name)].map((n) => `<option value="${esc(n)}">${n === "*" ? "Everyone" : esc(n)}</option>`).join("")}</select>
           <textarea id="cBody" class="grow" rows="2" placeholder="Write as you… (⌘↩ to send)"></textarea>
         </div>
-        <div class="row" style="margin-top:8px"><label class="small row" style="gap:5px" title="Wake resumes an agent that's on call so it reads your message right away. Ignored when messaging everyone."><input type="checkbox" id="cWake" checked> Wake them so they act on it now</label><span class="grow"></span><button class="primary" onclick="sendCompose()">Send</button></div>
+        <div class="row" style="margin-top:8px"><label class="small row" style="gap:5px" title="Wake starts an agent that's ready so it reads your message right away. Ignored when messaging everyone."><input type="checkbox" id="cWake" checked> Wake them so they act on it now</label><span class="grow"></span><button class="primary" onclick="sendCompose()">Send</button></div>
       </section></div>
     <section class="panel"><h2>Activity</h2>
       <div class="chips">${kinds.map(([k, l]) => `<span class="chip ${feedFilter.kinds.has(k) ? "on" : ""}" data-k="${k}">${l}</span>`).join("")}
@@ -517,7 +518,7 @@ function describe(e) {
       let method = "", reason = e.text;
       if (e.text.includes("::")) { const i = e.text.indexOf("::"); method = e.text.slice(0, i); reason = e.text.slice(i + 2); }
       else { const m = e.text.match(/^\[(\w+)\]\s*([\s\S]*)/); if (m) { method = m[1]; reason = m[2]; } }
-      const how = { on_call: "resumed it instantly", pending: "it'll see this when its turn ends", notified: "it was asleep — you were notified", read: "" }[method] ?? "";
+      const how = { on_call: "resumed it instantly", pending: "it'll see this when its turn ends", notified: "it's offline — it waits in its inbox", read: "" }[method] ?? "";
       return { k: "wake", line: `${A} <span class="pill wake">woke</span> ${B} <span class="faint">${how}</span>`, body: reason };
     }
     case "wake_limited": return { k: "guardrail", icon: "🛡", line: `${A}'s wake of ${B} was held`, sub: e.text };
@@ -650,31 +651,22 @@ async function wakeAgent(name) {
   const ag = agentByName(name);
   const asleep = ag && (ag.status === "asleep" || ag.status === "offline" || ag.status === "idle");
   openDialog(`Wake ${name}`, (asleep
-    ? `<div class="approval" style="margin-top:0"><b>${esc(name)} is ${ag.status === "idle" ? "off call" : "asleep"}</b>, so it isn't listening for wakes and can't be resumed from here. Your message will wait in its inbox. To resume it, open its thread in ${esc(appLabel(ag))}${ag.title ? ` (“${esc(ag.title)}”)` : ""} and send anything, e.g. “check your gang inbox”.</div>`
-    : `<p class="muted" style="margin-top:0">${esc(name)} gets this as a message and, if it's on call, resumes right away.</p>`) + `
+    ? `<div class="approval" style="margin-top:0"><b>${esc(name)} is offline</b>, so it can't be started from here. Your message will wait in its inbox. To reconnect it, open its chat in ${esc(appLabel(ag))}${ag.title ? ` (“${esc(ag.title)}”)` : ""} and send any message; it picks up what's waiting.</div>`
+    : `<p class="muted" style="margin-top:0">${esc(name)} gets this as a message and, if it's ready, starts on it right away.</p>`) + `
     <textarea id="wReason" rows="3" style="width:100%">Please check your gang inbox.</textarea>`,
     `<button class="primary" id="wGo">Wake</button>`);
   $("wGo").onclick = async () => {
     const r = await api("/api/wake", { to: name, reason: $("wReason").value }); dlg.close();
-    toast(r.method === "notified" ? `${name} is ${ag?.status === "idle" ? "off call" : "asleep"}: message left in its inbox. Open its thread to resume it.` : r.note); refresh();
+    toast(r.method === "notified" ? `${name} is offline: message left in its inbox. Open its chat and send any message to reconnect it.` : r.note); refresh();
   };
-}
-async function setWakeable(name, on) {
-  // the checkbox keeps focus, and a focused input holds back re-renders: let go of it however this turns out
-  document.activeElement?.blur?.();
-  try {
-    await api("/api/agent/wakeable", { name, on });
-    toast(on ? `${name} will wait on call after each turn` : `${name} will go idle after each turn; type to it anytime`);
-  } catch (e) { if (!e.shown) toast(`Couldn't change ${name}'s on-call switch: ${e.message}`); }
-  finally { try { await refresh(); } catch {} render(true); } // shows the switch as it really is
 }
 async function releaseLead(id) {
   const r = await api("/api/lead/release", { id });
-  toast(r.ok ? "Your lead is off call for now: type to it (it still gets the results later)" : "Your lead wasn't on call"); await refresh(); render(true);
+  toast(r.ok ? "Your lead stopped listening for now: type to it (it still gets the results later)" : "Your lead wasn't listening"); await refresh(); render(true);
 }
 async function releaseAgent(name) {
   const r = await api("/api/agent/release", { name });
-  toast(r.ok ? `${name} is off call for now: type to it in Codex (it goes back on call after its next turn)` : `${name} wasn't on call`); await refresh(); render(true);
+  toast(r.ok ? `${name} stopped listening for now: type to it in Codex (it listens again after its next turn)` : `${name} wasn't listening`); await refresh(); render(true);
 }
 async function removeAgent(name) { if (confirm(`Remove ${name} from the team? Its session keeps running; it just leaves the gang.`)) { await api("/api/agent/remove", { name }); refresh(); } }
 async function killJob(id) { if (confirm(`Stop job #${id}?`)) { await api("/api/job/kill", { id }); refresh(); } }
@@ -735,8 +727,8 @@ function waitingHtml() {
     block("OUT OF USAGE", n.limited.map((x) => `<div class="approval">${avatar(x.agent, true)} <b style="color:inherit">${esc(x.agent)}</b> · ${x.ready
       ? `limit has reset<div class="faint">Type “continue” in ${where(x)} to resume it.</div>`
       : `until ${resetAt(x.until)}<div class="faint">Its turn stopped. Gang will tell you when it can be resumed.</div>`}</div>`)) +
-    block("NOT LISTENING", n.stuck.map((x) => `<div class="approval">${avatar(x.agent, true)} <b style="color:inherit">${esc(x.agent)}</b> · ${x.n} wake${x.n > 1 ? "s" : ""} waiting since ${ago(x.since)}
-      <div class="faint">A teammate or your lead needs it, but it isn't on call. Type “check your gang inbox” in ${where(x)}.</div></div>`)) +
+    block("OFFLINE WITH WORK WAITING", n.stuck.map((x) => `<div class="approval">${avatar(x.agent, true)} <b style="color:inherit">${esc(x.agent)}</b> · ${x.n} wake${x.n > 1 ? "s" : ""} waiting since ${ago(x.since)}
+      <div class="faint">A teammate or your lead needs it, but it's offline. Send any message in ${where(x)} to reconnect it.</div></div>`)) +
     block("PROBLEMS WITH GANG", n.issues.map((i) => `<div class="approval">${esc(i.text)}${i.fix ? `<div class="faint">${esc(i.fix)}</div>` : ""}</div>`));
   return html ? `<div style="padding:10px 0;border-bottom:1px solid var(--line)">${html}</div>` : "";
 }
@@ -827,7 +819,6 @@ const GR = [
   ["max_running_jobs", "Running jobs per team", ""],
   ["max_job_hours", "Stop jobs after this many hours (0 = never)", ""],
   ["approval_nudge_s", "Notify me when an approval waits (seconds, 0 = off)", ""],
-  ["on_call_hours", "Hours a Codex agent stays on call after its last real turn", "Codex ends each wait after about an hour; gang renews it with a one-line turn until this runs out."],
 ];
 function guardrailsHtml(st) {
   const q = st.quiet_hours;

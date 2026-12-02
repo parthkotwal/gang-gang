@@ -50,6 +50,18 @@ export interface Session {
 }
 
 export const now = () => Date.now();
+
+/**
+ * The state users and agents see. Internally an agent "on_call" is one whose Stop hook is connected to the hub right
+ * now (reachable at no cost); everything not connected and not mid-turn is offline.
+ */
+export type State = "working" | "ready" | "offline" | "needs you";
+export function stateOf(a: { status: string; limited_until?: number | null; approval?: string | null }): State {
+  if (a.status === "waiting_permission" || a.approval || (a.limited_until && a.limited_until > Date.now())) return "needs you";
+  if (a.status === "working") return "working";
+  if (a.status === "on_call") return "ready";
+  return "offline";
+}
 export const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "team";
 
 const SCHEMA = `
@@ -115,6 +127,8 @@ export function openDb(path: string): DatabaseSync {
   // v4: the user's lead agent, and "via" labels for things it does on the user's behalf
   ensureColumn(db, "messages", "via", "TEXT");
   ensureColumn(db, "wakes", "via", "TEXT");
+  // how the wake was routed when sent (on_call / pending / waiting / notified); method can later become 'read'
+  ensureColumn(db, "wakes", "sent_as", "TEXT");
   ensureColumn(db, "activity", "via", "TEXT");
   db.exec(`CREATE TABLE IF NOT EXISTS leads (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, runtime TEXT NOT NULL DEFAULT '', session_id TEXT, transcript_path TEXT,

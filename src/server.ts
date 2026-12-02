@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { Core, DEFAULT_SETTINGS, HUB, HUMAN, oneLine } from "./core.ts";
 import { Jobs } from "./jobs.ts";
-import { openDb, now, type Agent } from "./db.ts";
+import { stateOf, openDb, now, type Agent } from "./db.ts";
 import { digest, readTranscript } from "./transcripts.ts";
 import { codexProjects, codexTurnInputs } from "./meta.ts";
 import { startWatch } from "./watch.ts";
@@ -53,7 +53,6 @@ function findCodex(): string {
 
 export function createHub(opts: { dbPath?: string; notify?: (t: string, b: string) => void; metaReader?: any } = {}) {
   const core = new Core(openDb(opts.dbPath ?? DB_PATH), { notify: opts.notify, metaReader: opts.metaReader });
-  if (process.env.GANG_RENEW_MARGIN_MS) core.renewMarginMs = Number(process.env.GANG_RENEW_MARGIN_MS); // tests
   if (process.env.GANG_LEAD_BATCH_MS) core.leadBatchMs = Number(process.env.GANG_LEAD_BATCH_MS); // tests
   const jobs = new Jobs(core);
   // A fresh hub has no live Stop-hook connections, so nobody is really on call.
@@ -70,7 +69,7 @@ export function createHub(opts: { dbPath?: string; notify?: (t: string, b: strin
 
   function teamView(team: string) {
     return core.agents(team).map((a) => ({
-      name: a.name, role: a.role, runtime: a.runtime, app: a.app, title: a.title, status: a.status, status_text: a.status_text,
+      name: a.name, role: a.role, runtime: a.runtime, app: a.app, title: a.title, state: stateOf(a), status_text: a.status_text,
       unread: core.unread(team, a.name).length, last_seen_s_ago: Math.round((now() - a.last_seen) / 1000),
     }));
   }
@@ -82,7 +81,7 @@ export function createHub(opts: { dbPath?: string; notify?: (t: string, b: strin
     const fresh = core.agent(team, name)!;
     const events = a.transcript_path ? readTranscript(a.transcript_path) : [];
     const base = { name: a.name, role: a.role, runtime: a.runtime, app: fresh.app, session_title: fresh.title, model: fresh.model,
-      branch: fresh.branch, folders: fresh.folders ? JSON.parse(fresh.folders) : [], status: a.status, status_text: a.status_text,
+      branch: fresh.branch, folders: fresh.folders ? JSON.parse(fresh.folders) : [], state: stateOf(a), status_text: a.status_text,
       tasks: core.tasks(team).filter((t) => t.owner === name && t.status !== "done").map((t) => ({ id: t.id, title: t.title, status: t.status })),
       claims: core.activeClaims(team).filter((c) => c.agent === name).map((c) => c.pattern),
       jobs: jobs.list(team).filter((j) => j.owner === name).slice(0, 5).map((j) => ({ id: j.id, name: j.name, status: j.status, progress: j.progress })),
@@ -232,7 +231,7 @@ export function createHub(opts: { dbPath?: string; notify?: (t: string, b: strin
           if (!res.writableEnded && !res.destroyed) send(res, 200, { text: t });
           return;
         }
-        const text = await core.stopWait(b.payload?.session_id, Number(b.timeout_ms ?? 3_500_000), (cb) => res.on("close", cb));
+        const text = await core.stopWait(b.payload?.session_id, Number(b.timeout_ms ?? 3_500_000), (cb) => res.on("close", cb), !!b.reconnect);
         // the app is still talking to gang right up to here (its turn record is written after this): count it as heard
         if (b.payload?.session_id) core.db.prepare("UPDATE sessions SET last_seen=? WHERE session_id=?").run(Date.now(), b.payload.session_id);
         if (!res.writableEnded && !res.destroyed) send(res, 200, { text });
@@ -302,7 +301,6 @@ export function createHub(opts: { dbPath?: string; notify?: (t: string, b: strin
           case "/api/job/kill": return send(res, 200, { ok: jobs.kill(Number(b.id)) });
           case "/api/job/start": return send(res, 200, jobs.start({ team: T, owner: b.owner || HUMAN, name: b.name, cmd: b.cmd, cwd: b.cwd, notify: b.notify, env: b.env }));
           case "/api/agent/remove": core.removeAgent(T, b.name); return send(res, 200, { ok: true });
-          case "/api/agent/wakeable": core.setWakeable(T, b.name, !!b.on); return send(res, 200, { ok: true });
           case "/api/agent/release": { // end an on-call wait now, without changing the switch
             const a = core.agent(T, b.name); const w = a?.session_id ? core.waiters.get(a.session_id) : undefined;
             if (a && w) { core.waiters.delete(a.session_id!); w.resolve(null); core.setStatus(a, "asleep"); }

@@ -5,7 +5,7 @@ import { basename, isAbsolute, resolve } from "node:path";
 import { homedir } from "node:os";
 import type { Agent, Claim, Decision, Lead, Message, Session, Status, Task, Team, Wake } from "./db.ts";
 import { randomUUID } from "node:crypto";
-import { now, slug } from "./db.ts";
+import { stateOf, now, slug } from "./db.ts";
 import { projectFor } from "./paths.ts";
 import { sessionMeta } from "./meta.ts";
 import { claudeResetAt, fmtTime, nudgeKind } from "./limits.ts";
@@ -25,7 +25,6 @@ export const DEFAULT_SETTINGS = {
   max_running_jobs: 4,                 // per team
   max_job_hours: 0,                    // kill jobs running longer than this (0 = no limit)
   approval_nudge_s: 45,                // notify you when an approval has waited this long
-  on_call_hours: 24,                   // keep Codex agents on call this long after their last real turn (0 = ~1 h)
 };
 export type Settings = typeof DEFAULT_SETTINGS;
 export const HUMAN = "human";
@@ -47,9 +46,7 @@ export function realPath(p: string): string { try { return realpathSync(p); } ca
 export class Core {
   db: DatabaseSync;
   waiters = new Map<string, Waiter>(); // session_id -> pending Stop-hook long-poll
-  /** How long before the Codex hook's own deadline the hub renews the on-call wait. */
-  renewMarginMs = 90_000;
-  onCallSince = new Map<string, number>(); // session_id -> start of the current on-call stretch (renewals keep it)
+  readySince = new Map<string, number>(); // session_id -> when its Stop hook started listening (cleared when woken)
   leadWaiters = new Map<string, (text: string | null) => void>(); // lead session_id -> Stop-hook long-poll
   /** Things wrong with gang's hookup to the apps (see health.ts), keyed so each shows once. */
   issues = new Map<string, { key: string; text: string; fix?: string; since: number; agent?: string; team?: string }>();
@@ -251,14 +248,7 @@ export class Core {
     } catch { /* metadata is best-effort */ }
   }
 
-  setWakeable(team: string, name: string, on: boolean) {
-    const a = this.agent(team, name);
-    if (!a) throw new Error(`no agent "${name}"`);
-    this.db.prepare("UPDATE agents SET wakeable=? WHERE team=? AND name=?").run(on ? 1 : 0, team, name);
-    this.activity(team, "status", HUMAN, name, on ? `turned on-call back on for ${name}` : `turned on-call off for ${name}: it goes idle after each turn`);
-    // switching off releases a thread that's on call right now, so the user can type to it
-    if (!on && a.session_id) { const w = this.waiters.get(a.session_id); if (w) { this.waiters.delete(a.session_id); w.resolve(null); this.setStatus(a, "idle"); } }
-  }
+
 
   removeAgent(team: string, name: string) {
     this.db.prepare("DELETE FROM agents WHERE team=? AND name=?").run(team, name);
@@ -410,7 +400,7 @@ export class Core {
       if (limited) return { delivered: false, method: "waiting", note: limited };
       const busy = target.status === "working" || target.status === "waiting_permission";
       return { delivered: false, method: busy ? "pending" : "waiting",
-        note: busy ? `${to} is busy; it will be woken when its turn ends.` : `${to} isn't on call right now; it will act on this when it's back.` };
+        note: busy ? `${to} is working; it will act on this when its turn ends.` : `${to} is offline; this waits for it, and the lead will ask the user to reconnect it.` };
     }
     const msg = opts.message ?? this.send(team, from, to, reason, "wake", null, { wake: false });
     const r = this.db.prepare(`INSERT INTO wakes (team, from_agent, to_agent, reason, created, exempt, via) VALUES (?,?,?,?,?,?,?)`)
@@ -433,20 +423,28 @@ export class Core {
       if ((from !== HUMAN || this.via) && !limited) this.notify(`gang: ${from} needs ${to}`, `${oneLine(reason, 140)} — open ${to}'s thread to wake it.`);
       this.db.prepare("UPDATE wakes SET method='notified' WHERE id=?").run(wakeId);
     }
+    this.db.prepare("UPDATE wakes SET sent_as=? WHERE id=?").run(method, wakeId);
     if (!opts.message) { // the wake message's activity row already exists; tag it as a wake
       this.db.prepare("UPDATE activity SET kind='wake', text=? WHERE ref=? AND kind='message'").run(`${method}::${reason}`, msg.id);
     } else if (method === "on_call") {
       this.activity(team, "wake", from, to, `on_call::(woken by this ${msg.kind === "msg" ? "message" : msg.kind})`);
     }
     const note = {
-      on_call: `${to} was on call and has been woken.`,
-      pending: `${to} is busy; it sees a notice at its next tool call and will be woken when its turn ends.`,
-      waiting: `${to} isn't on call right now; it will act on this when its current session next ends a turn.`,
+      on_call: `${to} was ready and is on it now.`,
+      pending: `${to} is working; it sees a notice at its next tool call and acts on this when its turn ends.`,
+      waiting: from === HUMAN && !this.via ? `${to} is offline; this waits in its inbox. To reconnect it, ${this.reconnectHint(target)}`
+        : `${to} is offline; this waits in its inbox, and the lead will ask the user to reconnect it.`,
       notified: from === HUMAN && !this.via
-        ? `${to} is ${target.status === "idle" ? "off call (its on-call switch is off)" : "asleep (not listening for wakes)"}, so it can't be resumed from here. Your message is in its inbox: open its thread in ${target.app ?? "its app"} and send anything to resume it.`
-        : `${to} is ${target.status === "idle" ? "off call" : "asleep"}; the user was notified to wake it. Your message is in its inbox.`,
+        ? `${to} is offline, so it can't be resumed from here. Your message is in its inbox: ${this.reconnectHint(target)}`
+        : `${to} is offline; the user was notified to reconnect it. Your message is in its inbox.`,
     }[method];
     return { delivered: method === "on_call", method, note: limited ?? note };
+  }
+
+  /** How the user brings an offline agent back: send anything in its chat (a link where the app has one). */
+  reconnectHint(a: Agent): string {
+    const where = a.runtime === "codex" && a.session_id ? `codex://threads/${a.session_id}` : `its chat in ${a.app ?? "its app"}`;
+    return `open ${where} and send any message; it picks up what's waiting in that turn.`;
   }
 
   private pendingWakes(a: Agent): Wake[] {
@@ -465,19 +463,43 @@ export class Core {
     const who = [...new Set(wakes.map((w) => this.senderLabel(w)))].join(", ") || "a teammate";
     const reasons = wakes.map((w) => `- ${this.senderLabel(w)}: "${oneLine(w.reason, 160)}"`).join("\n");
     this.waiters.delete(a.session_id!);
-    this.onCallSince.delete(a.session_id!);
+    this.readySince.delete(a.session_id!);
     this.setStatus(a, "working");
+    this.watchWake(a, unread.map((m) => m.id));
     waiter.resolve(`[gang] You were woken by ${who} via the gang hub (set up by the user).\n${reasons}\n` +
       `You have ${unread.length} unread message(s): call the gang \`inbox\` tool, act on them as appropriate, then stop when done.`);
   }
 
+  /** ms after a wake before gang checks that the agent really started on it. */
+  wakeCheckMs = 180_000;
+  /**
+   * Self-heal: a delivered wake should start a turn that reads its messages. If, a few minutes on, the agent has sent no
+   * hook event at all and those messages are still unread, the wake didn't take: show it offline (the messages stay
+   * unread, so they reach it the next time it runs) and log why. Nothing is re-sent, so nothing can be done twice.
+   */
+  private watchWake(a: Agent, msgIds: number[]) {
+    if (!a.session_id || !msgIds.length) return;
+    const at = now(), sid = a.session_id;
+    const t = setTimeout(() => {
+      const cur = this.agent(a.team, a.name);
+      if (!cur || cur.session_id !== sid || cur.status !== "working") return;
+      const seen = (this.db.prepare("SELECT last_seen FROM sessions WHERE session_id=?").get(sid) as any)?.last_seen ?? 0;
+      const stillUnread = this.unread(a.team, a.name).filter((m) => msgIds.includes(m.id)).length;
+      if (seen > at || !stillUnread) return;
+      this.setStatus(cur, "asleep");
+      this.activity(a.team, "status", a.name, null, `was woken ${Math.round((now() - at) / 60_000)} min ago but never started; now offline (its ${stillUnread} message(s) wait, unread)`);
+    }, this.wakeCheckMs);
+    t.unref?.();
+  }
+
   /** Stop hook long-poll. Resolves with continuation text, or null to let the agent stop. */
-  stopWait(sid: string, timeoutMs: number, onCancel: (cb: () => void) => void): Promise<string | null> {
+  stopWait(sid: string, timeoutMs: number, onCancel: (cb: () => void) => void, reconnect = false): Promise<string | null> {
     const a = this.agentBySession(sid);
     if (!a) return Promise.resolve(null);
     this.clearApproval(a);
-    // settle what the lead handed it (unless a wake is about to continue it anyway)
-    if (!(this.pendingWakes(a).length && this.unread(a.team, a.name).length)) {
+    // settle what the lead handed it (unless a wake is about to continue it anyway). A hook reconnecting after a hub
+    // restart is the same turn end, already settled: settling again would misread a reminder as ignored.
+    if (!reconnect && !(this.pendingWakes(a).length && this.unread(a.team, a.name).length)) {
       const nudge = this.settleFollowups(a);
       if (nudge) { this.setStatus(a, "working"); return Promise.resolve(nudge); }
     }
@@ -485,54 +507,47 @@ export class Core {
     // wakes whose messages it has already read (at a tool call) need no turn of their own
     if (this.pendingWakes(a).length && !this.unread(a.team, a.name).length)
       this.db.prepare("UPDATE wakes SET delivered_at=?, method='read' WHERE team=? AND to_agent=? AND delivered_at IS NULL").run(now(), a.team, a.name);
-    // on-call switched off for this agent: end the turn normally (a wake already waiting is still delivered)
-    if (!a.wakeable && !this.pendingWakes(a).length) { this.setStatus(a, "idle"); return Promise.resolve(null); }
     const prev = this.waiters.get(sid);
     if (prev) { this.waiters.delete(sid); prev.resolve(null); }
     return new Promise((resolve) => {
       let done = false;
       const finish = (text: string | null) => { if (!done) { done = true; clearTimeout(timer); resolve(text); } };
       const waiter: Waiter = { team: a.team, name: a.name, resolve: finish };
-      // Codex's Stop hook has a fixed timeout (~1 h). Shortly before it, renew: a one-line turn that ends right away
-      // and puts the agent back on call, up to on_call_hours after its last real work.
-      const since = this.onCallSince.get(sid) ?? now();
-      this.onCallSince.set(sid, since);
-      const renewable = a.runtime === "codex" && timeoutMs > 2 * this.renewMarginMs;
+      // Waiting costs nothing, so the wait runs until a message arrives or the hook's own limit (days); in practice the
+      // app quitting or restarting ends it first (onCancel below).
       const timer = setTimeout(() => {
-        if (renewable && this.waiters.get(sid) === waiter) {
-          const cur = this.agentBySession(sid);
-          const hours = this.settings(a.team).on_call_hours;
-          if (cur && cur.wakeable && now() - since < hours * 3600_000 && !this.holdReason(a.team)) {
-            this.waiters.delete(sid);
-            return finish("[gang] Automatic on-call renewal: nothing new for you. Do no work and call no tools; " +
-              "reply with just \"on call\" and end your turn.");
-          }
-        }
         if (this.waiters.get(sid) === waiter) {
           this.waiters.delete(sid);
+          this.readySince.delete(sid);
           const cur = this.agentBySession(sid);
-          if (cur) { this.setStatus(cur, "asleep"); this.activity(cur.team, "status", cur.name, null, "on-call window ended, now asleep"); }
+          if (cur) { this.setStatus(cur, "asleep"); this.activity(cur.team, "status", cur.name, null, "its listening window ended; now offline"); }
         }
         finish(null);
-      }, renewable ? timeoutMs - this.renewMarginMs : timeoutMs);
+      }, timeoutMs);
       const parkedAt = now();
       onCancel(() => {
         if (this.waiters.get(sid) === waiter) {
           this.waiters.delete(sid);
+          this.readySince.delete(sid);
           const cur = this.agentBySession(sid);
-          if (cur && cur.status === "on_call") this.setStatus(cur, "asleep");
+          if (cur && cur.status === "on_call") {
+            this.setStatus(cur, "asleep");
+            const m = Math.round((now() - parkedAt) / 60_000);
+            this.activity(cur.team, "status", cur.name, null, `stopped listening after ${m < 90 ? `${m} min` : `${(m / 60).toFixed(1)} h`} (its app ended the wait), now offline`);
+          }
           // Claude Code killed the wait at its default 10-minute hook limit: this chat still has the old hook settings
           const held = now() - parkedAt;
           if (cur?.runtime === "claude" && held > 9.5 * 60_000 && held < 10.5 * 60_000)
             this.issues.set(`claude10:${cur.team}/${cur.name}`, { key: `claude10:${cur.team}/${cur.name}`, agent: cur.name, team: cur.team, since: now(),
               text: `${cur.name}'s Claude chat stopped listening for wakes 10 minutes after its turn (Claude Code's default hook limit).`,
-              fix: `Close and reopen ${cur.name}'s chat so it loads gang's on-call hook setting.` });
+              fix: `Close and reopen ${cur.name}'s chat so it loads gang's current hook settings.` });
           else if (cur?.runtime === "claude" && held >= 10.5 * 60_000) this.issues.delete(`claude10:${cur.team}/${cur.name}`);
         }
         finish(null);
       });
       this.waiters.set(sid, waiter);
       if (this.pendingWakes(a).length) return this.deliverWake(a, waiter);
+      if (!this.readySince.has(sid)) this.readySince.set(sid, now());
       this.setStatus(a, "on_call");
     });
   }
@@ -667,7 +682,7 @@ export class Core {
     const mates = this.agents(a.team).filter((x) => x.name !== a.name);
     const team = this.team(a.team);
     const parts = [`[gang] You are ${a.name} (${a.role}) on team "${team?.name ?? a.team}".`];
-    if (mates.length) parts.push(`Teammates: ${mates.map((m) => `${m.name} (${m.role}, ${m.status})`).join(", ")}.`);
+    if (mates.length) parts.push(`Teammates: ${mates.map((m) => `${m.name} (${m.role}, ${stateOf(m)})`).join(", ")}.`);
     if (decisions.length) parts.push(`Team decisions in effect — follow these:\n${decisions.map((d) => `- #${d.id} ${d.title}${d.body ? `: ${oneLine(d.body, 160)}` : ""}`).join("\n")}`);
     if (myTasks.length) parts.push(`Your open tasks:\n${myTasks.map((t) => `- #${t.id} [${t.status}] ${t.title}${t.blocked_by.length ? ` (blocked by #${t.blocked_by.join(", #")})` : ""}`).join("\n")}`);
     if (claims.length) parts.push(`Files claimed by teammates (ask before editing):\n${claims.map((c) => `- ${short(c.pattern)} — ${c.agent}${c.note ? ` (${c.note})` : ""}`).join("\n")}`);
@@ -750,7 +765,6 @@ export class Core {
     if (event === "PostToolUse") this.engage(a);
     if (event === "UserPromptSubmit" && !String(p.prompt ?? "").includes("[gang]")) {
       this.db.prepare("UPDATE agents SET auto_turns=0 WHERE team=? AND name=?").run(a.team, a.name); // the user is back in the loop
-      this.onCallSince.delete(sid); // a fresh on-call window starts after this turn
     }
     if (event === "SessionStart") {
       // a chat that was reopened (not a compaction) has loaded the current hook settings
@@ -853,6 +867,8 @@ export class Core {
     return { approvals, unread, limited, stuck, issues };
   }
   /** One-line hint injected when the user talks to their lead. */
+  private leadRoster = new Map<string, string>();
+  private leadPromptAt = new Map<string, number>();
   leadNotice(lead: Lead): string | null {
     const l = { ...lead, last_noticed: this.leadNoticedAt.get(lead.id) ?? 0 };
     const { approvals, unread } = this.needsYou();
@@ -862,7 +878,13 @@ export class Core {
     const otherNew = (this.db.prepare("SELECT COUNT(*) n FROM activity WHERE id > ? AND via IS NULL").get(Math.max(l.seen_activity, l.noticed_activity)) as any).n;
     const newApprovals = approvals.filter((x) => x.at > l.last_noticed);
     const back = this.db.prepare("SELECT agent FROM followups WHERE lead_id=? AND ready_at IS NOT NULL AND delivered_at IS NULL").all(l.id) as any[];
-    if (!fresh.length && !newApprovals.length && otherNew <= 0 && !back.length) return null;
+    // the roster when it changed, or when the user comes back after a break (the start of a working session)
+    let roster = this.roster();
+    const prevR = this.leadRoster.get(l.id), lastAt = this.leadPromptAt.get(l.id) ?? 0;
+    this.leadPromptAt.set(l.id, now());
+    if (roster && roster === prevR && now() - lastAt < 30 * 60_000) roster = null;
+    else if (roster) this.leadRoster.set(l.id, roster);
+    if (!fresh.length && !newApprovals.length && otherNew <= 0 && !back.length) return roster;
     const maxM = (this.db.prepare("SELECT COALESCE(MAX(id),0) m FROM messages").get() as any).m;
     this.db.prepare("UPDATE leads SET noticed_message=?, noticed_activity=? WHERE id=?").run(maxM, maxA, l.id);
     this.leadNoticedAt.set(l.id, now());
@@ -875,7 +897,34 @@ export class Core {
     if (approvals.length) parts.push(`${approvals.length} approval(s) waiting (${approvals.map((a) => a.agent).join(", ")})`);
     if (otherNew > 0) parts.push(`${otherNew} team event(s) since your last brief`);
     const head = parts.length ? `[gang] Since your last look: ${parts.join("; ")}. Use the gang \`lead\` tool (action "brief") if it's relevant to what the user is asking.` : "";
-    return [results, head].filter(Boolean).join("\n\n") || null;
+    return [results, head, roster].filter(Boolean).join("\n\n") || null;
+  }
+  /**
+   * Who is reachable, per team, for the lead at each user message: first correct anything shown ready whose hook isn't
+   * actually connected, then list states, and name offline agents that have work waiting with how to reconnect them,
+   * all at once. Agents idle for a week are left out.
+   */
+  roster(): string | null {
+    const week = now() - 7 * 86_400_000;
+    const lines: string[] = [];
+    for (const t of this.teams()) {
+      const as = this.agents(t.id).filter((a) => a.last_seen > week || this.unread(t.id, a.name).length);
+      if (!as.length) continue;
+      for (const a of as) if (a.status === "on_call" && !(a.session_id && this.waiters.has(a.session_id))) this.setStatus(a, "asleep");
+      const by = new Map<string, string[]>();
+      for (const a of this.agents(t.id).filter((x) => as.some((y) => y.name === x.name))) {
+        const st = stateOf(a); by.set(st, [...(by.get(st) ?? []), a.name]);
+      }
+      const order = ["needs you", "working", "ready", "offline"];
+      const waiting = as.map((a) => this.agent(t.id, a.name)!).filter((a) => stateOf(a) === "offline").map((a) => {
+        const unread = this.unread(t.id, a.name).length;
+        const tasks = this.tasks(t.id).filter((x) => x.owner === a.name && ["open", "in_progress"].includes(x.status)).length;
+        return unread || tasks ? `${a.name} (${[unread && `${unread} unread`, tasks && `${tasks} open task(s)`].filter(Boolean).join(", ")}): ${this.reconnectHint(a)}` : null;
+      }).filter(Boolean);
+      lines.push(`${t.name}: ${order.filter((k) => by.has(k)).map((k) => `${k} ${by.get(k)!.join(", ")}`).join("; ")}` +
+        (waiting.length ? `\n  offline with work waiting (it stays theirs; ask the user once to reconnect them all):\n  - ${waiting.join("\n  - ")}` : ""));
+    }
+    return lines.length ? `[gang] Team availability now (ready = reachable at no cost):\n${lines.join("\n")}` : null;
   }
   /** Wake the lead (only if the user turned that on) when something needs the user. */
   pokeLead(text: string) {
@@ -937,7 +986,7 @@ export class Core {
   private settleFollowups(a: Agent): string | null {
     const fs = this.db.prepare("SELECT * FROM followups WHERE team=? AND agent=? AND ready_at IS NULL AND engaged=1 ORDER BY id").all(a.team, a.name) as any[];
     if (!fs.length) return null;
-    const canNudge = a.wakeable && !this.holdReason(a.team);
+    const canNudge = !this.holdReason(a.team);
     const ready = (f: any, result: string) => {
       this.db.prepare("UPDATE followups SET ready_at=?, result=? WHERE id=?").run(now(), result, f.id);
       this.activity(a.team, "followup", a.name, HUMAN, `reported back on what the lead asked: ${oneLine(f.ask, 100)}`);
@@ -1111,12 +1160,12 @@ export class Core {
    * it sits unseen until the model's next step, so the chat just shows "Thinking". Continue the turn so it's read.
    */
   userSteered(sid: string): boolean {
-    const text = "[gang] The user just sent you a message while you were on call. Gang has nothing for you; " +
+    const text = "[gang] The user just sent you a message while you were waiting for teammates. Gang has nothing for you; " +
       "read the user's message and respond to it.";
     const w = this.waiters.get(sid);
     if (w) {
       this.waiters.delete(sid);
-      this.onCallSince.delete(sid);
+      this.readySince.delete(sid);
       const a = this.agentBySession(sid);
       if (a) { this.setStatus(a, "working"); this.db.prepare("UPDATE agents SET auto_turns=0 WHERE team=? AND name=?").run(a.team, a.name); }
       w.resolve(text);
@@ -1146,17 +1195,11 @@ export class Core {
     return new Promise((resolve) => {
       let done = false;
       const finish = (t: string | null) => { if (!done) { done = true; clearTimeout(timer); resolve(t); } };
-      // Codex cuts the hook off after ~1 h: renew shortly before, while there's still something to wait for
-      const renewable = l.runtime === "codex" && timeoutMs > 2 * this.renewMarginMs;
+      // waits as long as the hook allows (days); results arriving meanwhile continue it (see deliverToLead)
       const timer = setTimeout(() => {
         if (this.leadWaiters.get(sid) === finish) this.leadWaiters.delete(sid);
-        const cur = this.leadBySession(sid);
-        const out = cur ? [...new Set([...this.openFollowups(cur.id).map((f: any) => f.agent), ...this.agentsBusy()])] : [];
-        if (renewable && cur?.status === "approved" && (out.length || cur.wake_on_needs))
-          return finish(`[gang] Automatic on-call renewal${out.length ? `: still waiting on ${out.join(", ")}` : ""}. Do no work and call no tools; ` +
-            `reply with just "waiting" and end your turn.`);
         finish(null);
-      }, renewable ? timeoutMs - this.renewMarginMs : timeoutMs);
+      }, timeoutMs);
       onCancel(() => { if (this.leadWaiters.get(sid) === finish) this.leadWaiters.delete(sid); finish(null); });
       this.leadWaiters.set(sid, finish);
     });

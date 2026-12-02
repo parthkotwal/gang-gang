@@ -15,16 +15,13 @@ prompt for you.
 - **Agent**: a session you've added to a team, with a name and a role (planner, implementer, reviewer, researcher, or your
   own). The dashboard shows each agent's session title from its app, plus app, model, effort, branch and folders, so you
   can tell which window it is.
-- **Agent states**:
-  - working
-  - idle · wakeable (Claude) / on call (Codex): finished its turn and waiting for teammates
-  - idle · off call: its on-call switch is off, so teammates can't wake it (type to it in its app)
-  - asleep: not listening for wakes; open its chat and type anything to resume it
-  - needs your approval
-  - out of usage, until its plan's limit resets
-- **On-call switch**: each agent card has an "on call" checkbox. Turn it off for a Codex agent you want to type to
-  freely (an on-call Codex chat shows as busy); it then ends each turn normally and teammates' messages wait in its
-  inbox.
+- **Agent states** (the same four everywhere: dashboard, the lead, and agents' view of teammates):
+  - **Working**: running a turn.
+  - **Ready**: finished its turn and listening for teammates, at no cost. A message starts it instantly.
+  - **Offline**: not listening, because its app ended the wait (the app quit or updated, the Mac restarted, or the chat
+    was closed). Messages wait in its inbox. Open its chat and send any message to reconnect it; it picks up what's
+    waiting in that turn.
+  - **Needs you**: a permission prompt, or out of usage until its plan's limit resets.
 
 ## Agent tools (one MCP server, same for every app)
 - **Team:** `register`, `team`, `inspect`
@@ -38,22 +35,25 @@ prompt for you.
   ends (or only messaged, or not told: `gang run --notify wake|message|none`).
 
 Delivery and waking:
-- Hooks add a short `[gang]` notice at an agent's next tool call. Claude agents are woken by a background `Stop` hook;
-  Codex agents wait "on call" after each turn. Waiting costs nothing, apart from Codex's hourly renewal (below).
-- A message to one agent wakes it so it acts on it: right away if it's on call, or as soon as its current turn ends
-  (also when it was asleep and you later reopen it). Messages of kind `fyi`, findings and decisions don't wake.
+- Hooks add a short `[gang]` notice at an agent's next tool call. After each turn, gang's `Stop` hook keeps the agent
+  listening for teammates (in the background for Claude; inside the open turn for Codex). Listening runs no model turns,
+  so it costs nothing.
+- A message to one agent wakes it so it acts on it: right away if it's ready, or as soon as its current turn ends
+  (also when it was offline and you later reconnect it). Messages of kind `fyi`, findings and decisions don't wake.
 - A message to everyone never wakes when you send it (each woken agent spends a turn; wake them one by one). An
   agent's or the lead's broadcast wakes the team only when it's a question, answer or handoff.
 - Several messages to a busy agent become one wake. Wakes are rate-limited (12 per agent per hour) and shown on the
   dashboard.
-- Claude agents stay wakeable for 24 hours after each turn (gang sets the Stop hook's timeout; Claude Code's default
-  would end it after 10 minutes).
-- Codex agents stay on call for up to 24 hours after their last real turn (Team settings → Guardrails), so an agent
-  you used yesterday afternoon still hears the lead the next morning. Codex ends a wait after about an hour, so gang
-  renews it just before then with a one-line turn ("on call"): about 24 small turns a day per idle Codex agent, each
-  re-reading the chat's context, mostly from cache. Lower the setting, or switch an agent's on-call off, to trade that
-  for agents you have to type to after a quiet stretch.
-- Typing into a Codex chat that's on call works as usual. Codex slips your message into the open turn without telling
+- How long an agent listens: until a message arrives, or its app ends the wait. Gang sets both apps' Stop hook timeout
+  to 7 days, so in practice the app quitting or updating ends it first (each app updates every day or two). There are
+  no renewal turns. Earlier versions renewed Codex waits hourly; a Nov 29 test held a Codex desktop wait for 2.5 hours,
+  through the Mac sleeping, and a message then woke it in 7 s.
+- When a wait ends, the activity log says so with how long it listened, and the agent shows offline right away.
+- A delivered wake should start a turn. If an agent sends no hook event for 3 minutes after a wake and hasn't read
+  the messages, gang shows it offline and logs why. Nothing is re-sent, so nothing is done twice; the messages are
+  still unread and reach it the next time it runs. A hook that reconnects after a hub restart doesn't repeat the
+  end-of-turn checks either.
+- Typing into a Codex chat that's listening works as usual. Codex slips your message into the open turn without telling
   gang, so the hub watches Codex's own log (read-only) for that and lets the turn go on within about a second. Before
   this, the chat sat at "Thinking" until you stopped it and sent again.
 
@@ -98,14 +98,19 @@ me?" or "tell impl-1 to rerun with 8192" and it handles it, with no copying betw
 - **As you, but labeled:** everything it does shows as *via lead*. Agents treat its messages as yours for coordination;
   anything destructive or out of scope still needs you directly. Its wakes count toward an agent's autonomy budget, and
   only you talking to an agent resets that budget. It never starts agents or answers permission prompts.
-- **Follows through:** when it hands an agent something, it waits on call (renewed like the agents') until there's a
+- **Follows through:** when it hands an agent something, it keeps listening (no renewal turns) until there's a
   real result: the task moving to review or done, or, without a task, the agent reporting something. A turn spent
   asking a teammate or waiting on a job doesn't count. An agent that stops without reporting is reminded once.
   Then the lead decides the next step and tells you. You can type to it while it waits (see below); the dashboard's
   "Let me type to the lead" button also ends the wait, and results still reach it later.
 - **Hears everything agents tell you:** work it didn't hand out, and anything after an agent's first report (a
-  "still running" followed by "done"). It stays on call while any agent is mid-turn, and messages to you are passed to
+  "still running" followed by "done"). It keeps listening while any agent is mid-turn, and messages to you are passed to
   it in batches (about 20 s), so you shouldn't have to tell the lead that someone finished.
+- **Team availability:** at the first message of a working session (after 30 minutes away), and whenever it changes, the
+  lead gets one line per team: who is working, ready, offline or needs you. Offline agents with messages or open tasks
+  waiting are listed together with how to reconnect each (a `codex://` link for Codex chats), so the lead asks you
+  once. Work stays with the agent that owns it; the lead doesn't hand it to a ready agent just because the owner is
+  offline.
 - **Heads-ups:** when you message it, it gets what's new (including the text of anything agents told you). Optionally (in the lead dialog, or with
   its `set_wake` action), the hub wakes its chat when something needs you.
 
@@ -123,10 +128,9 @@ prompt for you.
 | Ping-pong: two agents waking each other this many times each in 30 min holds the pair and alerts you | 3 |
 | Messages an agent can send per 10 min | 40 |
 | Running jobs per team; maximum job runtime | 4; off |
-| Hours a Codex agent stays on call after its last real turn | 24 |
 | **Pause** (header button or `gang pause`) and **quiet hours** | off |
 
-While paused or in quiet hours, agents finish their current turn but don't go on call, and teammates' wakes become plain
+While paused or in quiet hours, agents finish their current turn but don't listen for wakes, and teammates' wakes become plain
 messages. Your own messages and wakes always work. When a guardrail stops something, you get a note in your inbox and a
 notification (at most one per kind of guardrail per team every 10 minutes, so a busy team doesn't flood you).
 
@@ -218,6 +222,6 @@ and the hub DB stays in `~/.gang/gang.db`.
 - `npm test` (about 40 s, no real apps, no usage): unit tests, plus end-to-end runs with a real hub, MCP server and
   hook processes standing in for the apps. Each run uses its own hub on another port and its own temp `~/.gang`.
 - `npm run smoke` (about a minute, a few short turns of real usage): the real `codex exec` and an interactive
-  `claude` (in a hidden terminal, never on screen) join a throwaway team on a separate hub, hand work across, go on
-  call, and get woken by each other's replies. It catches app updates that changed hook, MCP or on-call behavior, so
+  `claude` (in a hidden terminal, never on screen) join a throwaway team on a separate hub, hand work across, listen,
+  and get woken by each other's replies. It catches app updates that changed hook, MCP or waiting behavior, so
   run it when the Health tab says an app updated. A pass records the versions in `~/.gang/smoke-pass.json`.

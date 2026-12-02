@@ -31,7 +31,6 @@ export function suspects(core: Core, team: string, agent: string, kind: string, 
     const sid = a.session_id;
     const listening = !!sid && core.waiters.has(sid);
     if (a.limited_until) out.push(`${a.name} is marked out of usage until ${fmtTime(a.limited_until, t)}.`);
-    if (!a.wakeable) out.push(`${a.name} has on-call switched off, so nothing can wake it.`);
     if (!sid) out.push(`${a.name} has no session bound, so gang can't tell which chat it is (its hooks may not be firing).`);
     if (!isLead && !listening && a.status !== "working") {
       const why = core.db.prepare(`SELECT ts, text FROM activity WHERE team=? AND actor=? AND kind='status' ORDER BY id DESC LIMIT 1`).get(a.team, a.name) as any;
@@ -45,7 +44,7 @@ export function suspects(core: Core, team: string, agent: string, kind: string, 
   }
   // relays and status checks to the lead: did what agents told the user reach it?
   if (isLead && lead) {
-    if (!lead.session_id || !core.leadWaiters.has(lead.session_id)) out.push("The lead wasn't on call when you typed to it.");
+    if (!lead.session_id || !core.leadWaiters.has(lead.session_id)) out.push("The lead wasn't listening when you typed to it.");
     const told = core.db.prepare(`SELECT id, team, from_agent, created FROM messages WHERE to_agent='human' AND created > ? AND from_agent NOT IN ('gang','human') ORDER BY id`).all(since) as any[];
     for (const m of told) {
       const f = core.db.prepare(`SELECT delivered_at FROM followups WHERE lead_id=? AND msg_id=? ORDER BY id DESC LIMIT 1`).get(lead.id, m.id) as any;
@@ -74,9 +73,9 @@ export function capture(core: Core, team: string, agent: string, kind: string, t
     at: t, when: new Date(t).toString(), team, agent, kind, text,
     suspects: suspects(core, team, agent, kind, t),
     agents: (teams ? core.agents(team) : core.agents()).map((a) => ({
-      team: a.team, name: a.name, runtime: a.runtime, status: a.status, last_seen: a.last_seen, wakeable: !!a.wakeable,
+      team: a.team, name: a.name, runtime: a.runtime, status: a.status, last_seen: a.last_seen,
       session: a.session_id ? a.session_id.slice(0, 8) : null, listening: !!a.session_id && core.waiters.has(a.session_id),
-      on_call_since: a.session_id ? core.onCallSince.get(a.session_id) ?? null : null,
+      ready_since: a.session_id ? core.readySince.get(a.session_id) ?? null : null,
       limited_until: a.limited_until, auto_turns: a.auto_turns, approval: !!a.approval,
     })),
     wakes: db.prepare(inTeams(`SELECT id, team, from_agent, to_agent, reason, created, delivered_at, method FROM wakes WHERE (created > ? OR delivered_at IS NULL)`))

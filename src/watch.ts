@@ -82,7 +82,7 @@ export function reconcileStatus(core: Core) {
     const quiet = t - Math.max(mtime, a.last_seen) > 45 * 60_000;
     if (ended === true || (ended === null && quiet)) {
       core.setStatus(a, "asleep");
-      core.activity(a.team, "status", a.name, null, ended ? "its turn had already ended; now shown as asleep" : "no activity for 45 min; now shown as asleep");
+      core.activity(a.team, "status", a.name, null, ended ? "its turn had already ended; now shown as offline" : "no activity for 45 min; now shown as offline");
     }
   }
 }

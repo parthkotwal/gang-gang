@@ -46,7 +46,7 @@ gang doctor
 
 Every line should be a ✓. Anything else comes with what to do about it.
 
-## 3. The weird part: hooks, "on call", and why gang works this way
+## 3. The weird part: hooks, "ready", and why gang works this way
 
 Claude and Codex don't let another program type into a chat. Gang works around that with **hooks**, which are
 commands the apps run at fixed moments in a turn. Those moments are the only times gang can speak to an agent:
@@ -58,19 +58,19 @@ commands the apps run at fixed moments in a turn. Those moments are the only tim
 | After each tool call | slips in a short `[gang] …` line if a teammate messaged it |
 | Before an edit | blocks edits to files another agent has claimed |
 | A permission prompt appears | shows it on the dashboard and notifies you if it waits |
-| **The turn ends** | **puts the agent "on call"** |
+| **The turn ends** | **keeps the agent listening ("ready")** |
 
-**On call** is the key idea. When an agent finishes a turn, gang's end-of-turn hook doesn't return right away. It
-waits, costing no tokens. If a teammate (or your lead) messages that agent, the hook returns with the message and the
+**Ready** is the key idea. When an agent finishes a turn, gang's end-of-turn hook doesn't return right away. It
+listens, costing no tokens. If a teammate (or your lead) messages that agent, the hook returns with the message and the
 agent picks it up immediately, as if you'd typed it. That's how agents wake each other.
 
 - **Claude** agents wait in the background. The chat looks idle and you can type to it normally.
-- **Codex** agents wait inside the turn, so the thread shows as busy ("gang: on call"). You can still type; gang
+- **Codex** agents wait inside the turn, so the thread shows as busy ("gang: ready"). You can still type; gang
   notices your message and steps aside within about a second.
-- A wait lasts up to 24 hours after the agent's last real work. Codex ends each wait after an hour, so gang renews it
-  with a tiny "on call" turn. That's a small, mostly-cached cost. Lower it under Team settings → Guardrails.
-- **Asleep** means the agent isn't listening anymore: the window ran out, you closed the chat, the app quit, or it
-  ran out of usage. Messages wait in its inbox. Type anything into its chat to bring it back.
+- An agent listens until a message arrives or its app ends the wait. No model turns are spent keeping it ready.
+- **Offline** means the agent isn't listening anymore: its app quit or updated, the Mac restarted, or you closed the
+  chat. Messages wait in its inbox. Send any message in its chat to reconnect it. When several agents with work
+  waiting are offline, your lead lists them together, once.
 
 ## 4. Your first team
 
@@ -100,7 +100,7 @@ gang lead prompt
 That copies a prompt. Paste it into the chat you want as your lead. The prompt carries a one-time setup code, so
 the chat becomes your lead as soon as it reads it, with nothing to approve. Each copy works once, within a day (and until the hub restarts).
 
-When the lead hands an agent work, it waits on call too, and gang wakes it with the result. It also hears everything
+When the lead hands an agent work, it keeps listening too, and gang wakes it with the result. It also hears everything
 agents tell you, so you shouldn't have to relay "impl-1 finished" yourself.
 
 ## 6. A first run
@@ -111,7 +111,7 @@ Tell your lead (or the planner directly):
 
 What you should see on the dashboard:
 
-1. The planner turns green (**working**), adds tasks, sends impl-1 a handoff, then turns blue (**on call**).
+1. The planner turns green (**working**), adds tasks, sends impl-1 a handoff, then turns blue (**ready**).
 2. impl-1 wakes on its own, claims the files it'll edit, works, and moves its task to review.
 3. Your lead gets the result and tells you what came back.
 
@@ -125,7 +125,7 @@ Gang can't do everything. The **N need you** button (top bar) lists every case w
 |---|---|---|
 | **Waiting for your approval** | Gang never answers permission prompts. | Open that chat and approve or deny. |
 | **Out of usage** | The turn just stopped; no hook runs after a usage limit. | When it resets, send "continue" in that chat. Gang reminds you. |
-| **Not listening** | A teammate or the lead messaged an agent that's asleep. | Open its chat and type anything, e.g. "check your gang inbox". |
+| **Offline with work waiting** | A teammate or the lead messaged an agent that's offline. | Open its chat and send any message; it picks up what's waiting. |
 | **Problems with gang** | An app update changed something gang relies on, or a hook is missing or untrusted. | Follow the fix shown (often `gang init` or trusting hooks in Codex). |
 
 Rule of thumb: **if you find yourself typing "continue", "check your inbox", "are you done?", or telling one agent
@@ -139,7 +139,7 @@ bugs". That's how gang gets better without you having to remember what happened.
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | An agent has no gang tools | The chat was open before install, or it's a cloud chat (ChatGPT, claude.ai) | Reopen it as a Claude Code / Codex chat on this Mac |
-| A Codex agent never shows "on call" | Its hooks aren't trusted (or the trust went stale after gang changed them) | `gang doctor`; Codex → Settings → Hooks. The Health tab flags a Codex agent that's busy while gang hears nothing from it |
+| A Codex agent never shows "ready" | Its hooks aren't trusted (or the trust went stale after gang changed them) | `gang doctor`; Codex → Settings → Hooks. The Health tab flags a Codex agent that's busy while gang hears nothing from it |
 | Something broke right after a Claude or Codex update | The app changed behavior gang relies on | `npm run smoke` in the gang-gang folder runs the real apps through a handoff and a wake, and says which step failed. After one pass, the Health tab tells you when Claude Code or Codex updates past the tested version |
 | A Codex chat sits at "Thinking" after you type | Gang didn't notice your message (Codex's log format may have changed) | Stop it and send again; check the Health tab |
 | A Claude agent stops listening 10 minutes after each turn | The chat started before gang set its hook timeout | Close and reopen that chat |

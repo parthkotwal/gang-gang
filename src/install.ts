@@ -9,7 +9,9 @@ import { lstatSync, readlinkSync, symlinkSync } from "node:fs";
 const CLAUDE_SETTINGS = join(homedir(), ".claude", "settings.json");
 const CODEX_HOOKS = join(homedir(), ".codex", "hooks.json");
 const CODEX_CONFIG = join(homedir(), ".codex", "config.toml");
-const MARK = "gang-gang"; // every installed command contains the repo path, which contains this
+const MARK = "gang-gang";
+/** Codex Stop hook timeout. Waiting costs nothing, so it's long: the app (quit, restart) ends a wait, not this. */
+export const CODEX_STOP_TIMEOUT_S = 7 * 24 * 3600; // every installed command contains the repo path, which contains this
 
 // Prefer a stable symlink (e.g. Homebrew's) over the versioned Cellar path, so upgrades don't break hooks
 // or invalidate Codex's hook trust (which is pinned to the command string).
@@ -46,8 +48,8 @@ export function isInstalled() {
   return (a.claude || a.codex) && (!a.claude || has(CLAUDE_SETTINGS)) && (!a.codex || has(CODEX_CONFIG));
 }
 
-/** How long a Claude agent stays wakeable after a turn. Claude Code kills hooks after 10 min unless told otherwise. */
-export const CLAUDE_ON_CALL_S = 24 * 3600;
+/** Claude Stop hook timeout. Waiting costs nothing, so it's long (Claude Code's default would end it after 10 min). */
+export const CLAUDE_STOP_TIMEOUT_S = 7 * 24 * 3600;
 export function claudeHooks() {
   const c = (event: string, extra: object = {}) => [{ hooks: [{ type: "command", command: hookCmd("claude", event), ...extra }] }];
   return {
@@ -57,8 +59,8 @@ export function claudeHooks() {
     Notification: c("Notification", { timeout: 10 }),
     PreToolUse: [{ matcher: "Edit|Write|MultiEdit|NotebookEdit", hooks: [{ type: "command", command: hookCmd("claude", "PreToolUse"), timeout: 10 }] }],
     PermissionRequest: c("PermissionRequest", { timeout: 10 }),
-    // the on-call wait: without an explicit timeout Claude Code ends it (and the agent's wakeability) after 10 minutes
-    Stop: c("Stop", { async: true, asyncRewake: true, timeout: CLAUDE_ON_CALL_S }),
+    // the listening wait after each turn (async, so it never blocks the chat; exit 2 wakes the session)
+    Stop: c("Stop", { async: true, asyncRewake: true, timeout: CLAUDE_STOP_TIMEOUT_S }),
     // fires instead of Stop when a turn dies on an API error, e.g. the plan's usage limit
     StopFailure: c("StopFailure", { timeout: 10 }),
   };
@@ -96,7 +98,7 @@ function installCodex() {
     PostToolUse: x("PostToolUse", 10),
     PreToolUse: [{ matcher: "apply_patch|Edit|Write", hooks: [{ type: "command", command: hookCmd("codex", "PreToolUse"), timeout: 10 }] }],
     PermissionRequest: x("PermissionRequest", 10),
-    Stop: x("Stop", 3600, { statusMessage: "gang: on call (waiting for teammates)" }),
+    Stop: x("Stop", CODEX_STOP_TIMEOUT_S, { statusMessage: "gang: ready (listening for teammates)" }),
   });
   writeJson(CODEX_HOOKS, ch);
   let toml = existsSync(CODEX_CONFIG) ? readFileSync(CODEX_CONFIG, "utf8") : "";
