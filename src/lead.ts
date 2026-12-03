@@ -171,7 +171,9 @@ export function leadAction(core: Core, jobs: Jobs, deps: { inspectAgent: Functio
       return rows.length ? rows.reverse().map((m) => `${m.read_at ? "" : "• "}${msgLine(m)}`) : "Nothing unread for the user.";
     }
     case "read": {
-      const ids = a.ids ?? (core.db.prepare(`SELECT id FROM messages WHERE to_agent='human' AND team IN (${mine.map(() => "?").join(",") || "''"})`).all(...mine) as any[]).map((r) => r.id);
+      // only messages to the user in this lead's teams, whatever ids were passed
+      const own = (core.db.prepare(`SELECT id FROM messages WHERE to_agent='human' AND team IN (${mine.map(() => "?").join(",") || "''"})`).all(...mine) as any[]).map((r) => r.id);
+      const ids = a.ids ? own.filter((id: number) => a.ids.includes(id)) : own;
       for (const t of mine) core.markRead(t, HUMAN, ids);
       return { marked: ids.length };
     }

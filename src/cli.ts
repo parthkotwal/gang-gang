@@ -29,7 +29,8 @@ const HELP = `GANG GANG! — a cross-agent hub for your Claude Code and Codex se
                              covering this folder). One paste, no approval step. Each team can have its own lead;
                              --all-teams instead makes one for every team without a lead of its own.
   gang lead approve [id]     approve a pending lead (id needed if several are waiting)
-  gang lead revoke [--team T] remove a team's lead (or the only lead), and reject pending requests
+  gang lead revoke [--team T | --all-teams]  remove a team's lead (default: the only lead, or this folder's
+                             team's), or the lead covering every team without its own; rejects pending requests for it
   gang pause | resume        stop/allow agent-initiated wakes for this folder's team
   gang autostart on|off      start the hub at login (on by default after init)
   gang start | stop | status manage the background hub (auto-starts when agents use gang)
@@ -150,7 +151,7 @@ async function main(): Promise<number> {
       const sub = rest[0] ?? "status";
       const allTeams = bool("--all-teams");
       // --team, else the team covering this folder; `prompt` needs one unless --all-teams asks for a gang-wide lead
-      const teamRow = allTeams ? null : await findTeam(sub === "prompt");
+      const teamRow = allTeams ? null : await findTeam(sub === "prompt" || (sub === "revoke" && !!teamFlag));
       const teamName = (id: string | null) => id ? ((s.teams as any[]).find((t) => t.id === id)?.name ?? id) : "every team without its own lead";
       const describe = (l: any) => `${l.name} for ${teamName(l.team)} (${l.runtime}${l.cwd ? `, ${l.cwd}` : ""}) — ${l.status}${l.wake_on_needs ? ", wakes when something needs you" : ""}`;
       if (sub === "prompt") {
@@ -176,10 +177,15 @@ async function main(): Promise<number> {
         return 0;
       }
       if (sub === "revoke") {
+        // --all-teams: the gang-wide lead; --team: that team's; otherwise the only lead, or the lead of this folder's team
         const approved = leads.filter((l) => l.status === "approved");
-        const target = teamRow ? approved.filter((l) => l.team === teamRow.id) : approved.length <= 1 ? approved : null;
-        if (!target) { console.log("You have several leads. Say which: gang lead revoke --team <team>"); for (const l of approved) console.log(`  ${describe(l)}`); return 1; }
-        for (const l of [...target, ...leads.filter((l) => l.status === "pending")]) await client.postJson(`${HUB_URL}/api/lead/revoke`, { id: l.id });
+        const wide = approved.filter((l) => !l.team);
+        const folderOwn = teamRow ? approved.filter((l) => l.team === teamRow.id) : [];
+        const target = allTeams ? wide : teamFlag ? folderOwn : approved.length <= 1 ? approved : folderOwn.length ? folderOwn : null;
+        if (!target) { console.log("You have several leads. Say which: gang lead revoke --team <team>, or --all-teams for the one covering every team without its own"); for (const l of approved) console.log(`  ${describe(l)}`); return 1; }
+        const teamOfTarget = allTeams ? null : (target[0]?.team ?? teamRow?.id ?? null);
+        const pending = leads.filter((l) => l.status === "pending" && (l.team ?? null) === teamOfTarget);
+        for (const l of [...target, ...pending]) await client.postJson(`${HUB_URL}/api/lead/revoke`, { id: l.id });
         console.log(target.length ? `Revoked ${target.map(describe).join("; ")}.` : "No lead to revoke.");
         return 0;
       }

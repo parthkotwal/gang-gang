@@ -785,3 +785,28 @@ test("leads per team: own approval, routing, and a tool scoped to the lead's tea
   assert.throws(() => run(b, "thread", { id: bench.id }), /another team's lead/);
   assert.throws(() => run(b, "team_create", { name: "X", folders: [] }), /you lead one team/);
 });
+
+test("leads per team: re-pasting for another team moves the lead; deleting a team revokes its lead; read stays in its team", () => {
+  const { core, T } = setup();
+  core.leadBatchMs = 0;
+  const jobs = new Jobs(core);
+  const O = core.createTeam("Other", ["/other"]).id;
+  core.register({ team: O, name: "solo", role: "implementer", runtime: "claude", cwd: "/other", session_id: "s-solo" });
+  const a = core.registerLead({ name: "lead", runtime: "claude", cwd: "/", session_id: "s-la", code: core.newLeadCode(T) });
+  const b = core.registerLead({ name: "lead", runtime: "claude", cwd: "/", session_id: "s-lb", code: core.newLeadCode(O) });
+  // the same chat pastes a fresh prompt for Other: it now leads Other, and replaces Other's lead
+  const moved = core.registerLead({ name: "lead", runtime: "claude", cwd: "/", session_id: "s-la", code: core.newLeadCode(O) });
+  assert.equal(moved.id, a.id); assert.equal(moved.team, O); assert.equal(moved.status, "approved");
+  assert.equal(core.lead(b.id)!.status, "revoked");
+  assert.equal(core.leadFor(T), undefined);
+  // read with explicit ids only marks this lead's team's messages
+  const benchMsg = core.send(T, "impl", "human", "bench note", "msg").id;
+  const otherMsg = core.send(O, "solo", "human", "other note", "msg").id;
+  const deps = { inspectAgent: () => ({ events: [] }), joinPrompt: () => "" };
+  assert.deepEqual(leadAction(core, jobs, deps, core.lead(a.id)!, "read", { ids: [benchMsg, otherMsg] }), { marked: 1 });
+  const readAt = (id: number) => (core.db.prepare("SELECT read_at FROM receipts WHERE message_id=? AND agent='human'").get(id) as any)?.read_at ?? null;
+  assert.equal(readAt(benchMsg), null); assert.ok(readAt(otherMsg));
+  // deleting a team revokes its lead
+  core.deleteTeam(O);
+  assert.equal(core.lead(a.id)!.status, "revoked");
+});

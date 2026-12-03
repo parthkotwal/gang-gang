@@ -109,6 +109,7 @@ export class Core {
   }
   deleteTeam(id: string) {
     this.db.prepare("DELETE FROM squad_members WHERE squad_id IN (SELECT id FROM squads WHERE team=?)").run(id);
+    for (const l of this.db.prepare("SELECT id FROM leads WHERE team=? AND status != 'revoked'").all(id) as any[]) this.revokeLead(l.id);
     for (const t of ["agents", "claims", "tasks", "decisions", "messages", "wakes", "activity", "jobs", "squads"]) this.db.prepare(`DELETE FROM ${t} WHERE team=?`).run(id);
     this.db.prepare("DELETE FROM teams WHERE id=?").run(id);
   }
@@ -995,7 +996,12 @@ export class Core {
     const existing = this.leadBySession(p.session_id);
     if (existing) {
       this.db.prepare("UPDATE leads SET name=?, last_seen=? WHERE id=?").run(p.name, now(), existing.id);
-      if (valid && existing.status === "pending") { this.db.prepare("UPDATE leads SET team=? WHERE id=?").run(team, existing.id); this.approveLead(existing.id); }
+      if (valid) {
+        // a fresh setup code decides the team, also for a chat that's already a lead (re-pasted for another team)
+        this.db.prepare("UPDATE leads SET team=? WHERE id=?").run(team, existing.id);
+        if (existing.status === "pending") this.approveLead(existing.id);
+        else this.db.prepare("UPDATE leads SET status='revoked' WHERE status='approved' AND id != ? AND team IS ?").run(existing.id, team);
+      }
       return this.lead(existing.id)!;
     }
     const id = randomUUID();
