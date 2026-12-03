@@ -517,17 +517,26 @@ function openSquad(id) {
 }
 async function saveSquad(id) {
   const members = [...document.querySelectorAll(".qMem:checked")].map((x) => x.value);
-  const body = { name: $("qName").value, responsibility: $("qResp").value, agreements: $("qAgree").value, captain: $("qCap").value || null };
-  if (id) {
-    const q = S.squads.find((x) => x.id === id);
-    await api("/api/squad/update", { id, ...body, add: members.filter((m) => !q.members.includes(m)), remove: q.members.filter((m) => !members.includes(m)) });
-  } else await api("/api/squad/create", { ...body, members });
+  const body = { name: $("qName").value.trim(), responsibility: $("qResp").value, agreements: $("qAgree").value, captain: $("qCap").value || null };
+  if (!body.name) { toast("Give the squad a name"); $("qName").focus(); return; }
+  if (body.captain && !members.includes(body.captain)) members.push(body.captain); // the captain is always a member
+  try {
+    if (id) {
+      const q = S.squads.find((x) => x.id === id);
+      if (!q) { toast("That squad no longer exists"); dlg.close(); return refresh(); }
+      await api("/api/squad/update", { id, ...body, add: members.filter((m) => !q.members.includes(m)), remove: q.members.filter((m) => !members.includes(m)) });
+    } else await api("/api/squad/create", { ...body, members });
+  } catch (e) {
+    if (!e?.shown) toast("Couldn't reach the hub; nothing changed");
+    return; // keep the dialog open so nothing typed is lost
+  }
   dlg.close(); toast(id ? "Squad updated" : "Squad created"); refresh();
 }
 async function dissolveSquad(id) {
   const q = S.squads.find((x) => x.id === id);
   if (!confirm(`Dissolve squad “${q.name}”? Its members' tasks and work stay as they are.`)) return;
-  await api("/api/squad/dissolve", { id }); dlg.close(); toast("Squad dissolved"); refresh();
+  try { await api("/api/squad/dissolve", { id }); } catch (e) { if (!e?.shown) toast("Couldn't reach the hub; nothing changed"); return; }
+  dlg.close(); toast("Squad dissolved"); refresh();
 }
 
 function overviewHtml() {

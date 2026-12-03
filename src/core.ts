@@ -298,9 +298,12 @@ export class Core {
 
 
   removeAgent(team: string, name: string) {
+    const captained = this.squads(team).filter((q) => q.captain === name);
     this.db.prepare("DELETE FROM agents WHERE team=? AND name=?").run(team, name);
     this.db.prepare("UPDATE squads SET captain=NULL WHERE team=? AND captain=?").run(team, name);
     this.db.prepare("DELETE FROM squad_members WHERE agent=? AND squad_id IN (SELECT id FROM squads WHERE team=?)").run(name, team);
+    // a squad that lost its captain hears about it (quietly), so nobody keeps routing coordination to it
+    for (const q of captained) this.squadNote(team, q.members.filter((m) => m !== name), `${name} left the team, so squad "${q.name}" has no captain now.`);
     for (const [k, i] of this.issues) if (i.agent === name && (i.team ?? team) === team) this.issues.delete(k);
     this.db.prepare("UPDATE claims SET released=? WHERE team=? AND agent=? AND released IS NULL").run(now(), team, name);
     this.activity(team, "remove", HUMAN, name, `removed ${name} from the team`);
@@ -308,13 +311,22 @@ export class Core {
 
   // ---------- squads ----------
   // Named groups inside a team, set up by the user (or their lead). Membership is context, never a restriction:
-  // anyone still messages anyone. The captain only coordinates (takes work addressed to the squad).
+  // anyone still messages anyone. The captain only coordinates the squad's work.
   squads(team: string, all = false): (Squad & { members: string[] })[] {
     const rows = this.db.prepare(`SELECT * FROM squads WHERE team=? ${all ? "" : "AND status='active'"} ORDER BY id`).all(team) as unknown as Squad[];
-    return rows.map((q) => ({ ...q, members: (this.db.prepare("SELECT agent FROM squad_members WHERE squad_id=? ORDER BY added, agent").all(q.id) as any[]).map((r) => r.agent) }));
+    if (!rows.length) return [];
+    // all members in one query (the dashboard polls this every couple of seconds)
+    const members = new Map<number, string[]>();
+    for (const r of this.db.prepare(`SELECT squad_id, agent FROM squad_members WHERE squad_id IN (SELECT id FROM squads WHERE team=?) ORDER BY added, agent`).all(team) as any[])
+      members.set(r.squad_id, [...(members.get(r.squad_id) ?? []), r.agent]);
+    return rows.map((q) => ({ ...q, members: members.get(q.id) ?? [] }));
   }
   squad(team: string, ref: string | number): Squad & { members: string[] } {
-    const q = this.squads(team).find((x) => x.id === Number(ref) || x.name.toLowerCase() === String(ref).trim().toLowerCase());
+    // a number is an id (the dashboard); text is a name first, so a squad named "2" is found by its name
+    const all = this.squads(team);
+    const key = String(ref).trim().toLowerCase();
+    const q = typeof ref === "number" ? all.find((x) => x.id === ref)
+      : all.find((x) => x.name.toLowerCase() === key) ?? (/^\d+$/.test(key) ? all.find((x) => x.id === Number(key)) : undefined);
     if (!q) throw new Error(`no squad "${ref}". Squads: ${this.squads(team).map((x) => x.name).join(", ") || "(none)"}`);
     return q;
   }
@@ -353,6 +365,8 @@ export class Core {
   updateSquad(team: string, ref: string | number, p: { name?: string; responsibility?: string; agreements?: string;
     captain?: string | null; add?: string[]; remove?: string[] }) {
     const q = this.squad(team, ref);
+    if (p.captain && (p.remove ?? []).map((n) => String(n).trim()).includes(p.captain.trim()))
+      throw new Error(`${p.captain.trim()} can't be made captain and removed from the squad at once`);
     const changes: string[] = [];
     const set = (col: string, v: any) => this.db.prepare(`UPDATE squads SET ${col}=?, updated=? WHERE id=?`).run(v, now(), q.id);
     if (p.name !== undefined && p.name.trim() && p.name.trim() !== q.name) {
@@ -845,7 +859,7 @@ export class Core {
     const squads = this.squadsOf(a.team, a.name);
     if (squads.length) parts.push(`Your squads (set up by the user):\n${squads.map((q) => `- ${q.name}${q.responsibility ? `: ${oneLine(q.responsibility, 160)}` : ""}. ` +
       `Members: ${q.members.map((n) => n === a.name ? "you" : n).join(", ")}.` +
-      `${q.captain ? q.captain === a.name ? " You're its captain, appointed by the user: you take work addressed to the squad and coordinate it (who does what, unblocking), not technical calls for others." : ` Captain: ${q.captain}, appointed by the user to coordinate the squad's work.` : ""}` +
+      `${q.captain ? q.captain === a.name ? " You're its captain, appointed by the user: when the user, their lead or teammates bring the squad's work to you, coordinate it (who does what, unblocking), not technical calls for others." : ` Captain: ${q.captain}, appointed by the user to coordinate the squad's work.` : ""}` +
       `${q.agreements ? ` Working agreements: ${oneLine(q.agreements, 240)}` : ""}`).join("\n")}\nSquads are context, not walls: message anyone directly, including outside your squads.`);
     if (decisions.length) parts.push(`Team decisions in effect — follow these:\n${decisions.map((d) => `- #${d.id} ${d.title}${d.body ? `: ${oneLine(d.body, 160)}` : ""}`).join("\n")}`);
     if (myTasks.length) parts.push(`Your open tasks:\n${myTasks.map((t) => `- #${t.id} [${t.status}] ${t.title}${t.blocked_by.length ? ` (blocked by #${t.blocked_by.join(", #")})` : ""}`).join("\n")}`);

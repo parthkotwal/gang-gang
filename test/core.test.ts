@@ -810,3 +810,18 @@ test("leads per team: re-pasting for another team moves the lead; deleting a tea
   core.deleteTeam(O);
   assert.equal(core.lead(a.id)!.status, "revoked");
 });
+
+test("squads: names win over ids, captain can't be named and removed at once, losing a captain is announced", () => {
+  const { core, T } = setup();
+  core.register({ team: T, name: "rev", role: "reviewer", runtime: "claude", cwd: "/repo", session_id: "s-rev" });
+  const first = core.createSquad(T, { name: "alpha", members: ["impl"] });
+  const two = core.createSquad(T, { name: String(first.id), members: ["rev"] }); // a squad named like the other's id
+  assert.equal(core.squad(T, String(first.id)).id, two.id, "text finds by name");
+  assert.equal(core.squad(T, first.id).id, first.id, "a number finds by id");
+  assert.throws(() => core.updateSquad(T, "alpha", { captain: "impl", remove: ["impl"] }), /made captain and removed/);
+  core.updateSquad(T, "alpha", { captain: "planner" });
+  assert.match(core.briefing(core.agent(T, "planner")!), /bring the squad's work to you, coordinate it/);
+  core.removeAgent(T, "planner");
+  assert.equal(core.squad(T, "alpha").captain, null);
+  assert.match(core.unread(T, "impl").at(-1)!.body, /planner left the team, so squad "alpha" has no captain now/);
+});
