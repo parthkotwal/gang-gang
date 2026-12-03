@@ -77,7 +77,7 @@ export class Core {
   }
   /** How an agent should see a sender: the user, the user via their lead, or a teammate. */
   senderLabel(m: { from_agent: string; via?: string | null }) {
-    return m.from_agent === HUMAN ? (m.via ? `the user (via their lead ${m.via})` : "the user") : m.from_agent;
+    return m.from_agent === HUMAN ? (m.via ? `the user (via their lead${m.via !== "lead" ? ` ${m.via}` : ""}; reply to "human")` : "the user") : m.from_agent;
   }
 
   // ---------- teams ----------
@@ -310,6 +310,8 @@ export class Core {
    */
   send(team: string, from: string, to: string, body: string, kind = "msg", thread_id: number | null = null,
     opts: { wake?: boolean } = {}): Message & { wake?: any } {
+    // the user's lead reads everything sent to the user: "lead" (or "user") is just another name for "human" here
+    if ((to === "lead" || to === "user") && !this.agent(team, to)) to = HUMAN;
     if (to !== "*" && to !== HUMAN && !this.agent(team, to)) {
       const names = this.agents(team).map((a) => a.name).join(", ") || "(none)";
       throw new Error(`no agent "${to}" in this team. Known: ${names}, human, *`);

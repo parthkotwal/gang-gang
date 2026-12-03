@@ -318,14 +318,14 @@ test("lead: acts as the user, labeled via lead; agents see the label; budget not
   const m = core.inbox(T, "impl").at(-1)!;
   assert.equal(m.from_agent, "human");
   assert.equal((m as any).via, "lead");
-  assert.match(core.senderLabel(m as any), /the user \(via their lead lead\)/);
+  assert.match(core.senderLabel(m as any), /the user \(via their lead; reply to "human"\)/);
   const act = core.db.prepare("SELECT * FROM activity WHERE team=? AND kind='message' ORDER BY id DESC LIMIT 1").get(T) as any;
   assert.equal(act.via, "lead");
   // lead wakes increment the autonomy budget and are held when it's spent
   core.updateSettings(T, { autonomy_budget: 1 });
   const p = core.stopWait("s-impl", 5000, never);
   run("wake", { to: "impl", reason: "go" });
-  assert.match((await p)!, /the user \(via their lead lead\)/);
+  assert.match((await p)!, /the user \(via their lead; reply to "human"\)/);
   assert.equal(core.agent(T, "impl")!.auto_turns, 1);
   assert.equal(run("wake", { to: "impl", reason: "again" }).method, "budget");
   assert.equal(core.via, null, "via label is cleared after acting");
@@ -671,4 +671,10 @@ test("Claude desktop reopens a chat under a new session id: gang follows it to t
   core.db.prepare("UPDATE sessions SET last_seen=? WHERE session_id='new2'").run(Date.now() - 120_000);
   core.hookEvent("claude", "Stop", { session_id: "new3", transcript_path: p3 });
   assert.equal(core.agent(T, "rev")!.session_id, "new3");
+});
+
+test("Dec 2: an agent replying to \"lead\" reaches the user (and so the lead), instead of failing as an unknown teammate", () => {
+  const { core, T } = setup();
+  const m = core.send(T, "planner", "lead", "final handoff");
+  assert.equal(m.to_agent, "human");
 });

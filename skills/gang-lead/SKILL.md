@@ -38,6 +38,8 @@ Everything goes through one MCP tool, `lead`, with an `action` argument.
   `question`, `handoff` or `answer`, or `wake: true`. Use `wake` only to nudge without a new message. Wakes you cause count toward each agent's
   autonomy budget; only the user talking to that agent directly resets it.
 - You can't approve permission prompts. Tell the user where to approve them.
+- Ask agents to report to **the user** (`send` to "human"), not to "you" or "the lead": everything sent to the user
+  reaches you, and agents' own safety checks may block messages to what looks like an unknown third party.
 
 ## Availability
 - Each user message comes with a `[gang] Team availability now` note: per team, who is **working**, **ready**

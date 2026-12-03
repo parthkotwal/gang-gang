@@ -198,7 +198,7 @@ test("lead: register → approve → brief → act as the user, through real MCP
   await callTool(leadClient, "lead", { action: "reply", id: qid, body: "seeds 1-3" });
   const inbox = await callTool(codex, "inbox", {}, "codex-sess");
   const reply = inbox.find((m: any) => m.body === "seeds 1-3");
-  assert.match(reply.from, /the user \(via their lead lead\)/);
+  assert.match(reply.from, /the user \(via their lead; reply to "human"\)/);
   s = await state();
   assert.ok(s.activity.some((a: any) => a.via === "lead" && a.kind === "message"));
   } finally { await leadClient.close(); }
