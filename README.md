@@ -15,6 +15,14 @@ prompt for you.
 - **Agent**: a session you've added to a team, with a name and a role (planner, implementer, reviewer, researcher, or your
   own). The dashboard shows each agent's session title from its app, plus app, model, effort, branch and folders, so you
   can tell which window it is.
+- **Squad** (optional): a named group inside a team, with a responsibility, optional working agreements and an
+  optional **captain**. You or your lead set squads up, change them and dissolve them (dashboard **＋ Squad**, or ask the
+  lead). An agent can be in several squads or none. Squads are context, not walls: members still message anyone, and
+  routine messages don't go through the captain. The captain coordinates the squad's work (who does what, unblocking),
+  not technical calls for others. Each agent sees its squads, members and captain at session start and in `team`, framed
+  as set up by you; changes reach the affected agents as a quiet note (nothing wakes). The dashboard groups agent cards
+  by squad, marks captains and agents in several squads, lists agents in no squad, and flags squad members that are
+  offline with work waiting. The lead's `squads` action is a short briefing built from existing state.
 - **Agent states** (the same four everywhere: dashboard, the lead, and agents' view of teammates):
   - **Working**: running a turn.
   - **Ready**: finished its turn and listening for teammates, at no cost. A message starts it instantly.

@@ -41,7 +41,7 @@ export async function runMcp() {
   tool("register", "Join a gang team under a name and role (the user tells you which). Call once per session before other gang tools. Returns a briefing: teammates, decisions in effect, your tasks, file claims.",
     { team: z.string().optional().describe("team name the user gave you; omit to use the team covering this folder"),
       name: z.string().describe("your agent name, e.g. planner-1"), role: z.string().describe("e.g. planner, implementer, reviewer, researcher") });
-  tool("team", "List teammates with their state (working / ready / offline / needs you), focus, and unread counts, plus running jobs.", {});
+  tool("team", "List teammates with their state (working / ready / offline / needs you), focus, and unread counts, plus squads (groups the user set up, with captains), running jobs, open tasks and decisions.", {});
   tool("inspect", "Look at a teammate's recent work: digest (last request, last reply, files touched, recent actions, findings, jobs) or a timeline of events from their transcript.",
     { agent: z.string(), view: z.enum(["digest", "timeline"]).optional(), limit: z.number().int().optional() });
   tool("send", "Send a message to a teammate (or '*' for everyone, or 'human' for the user; the user's lead reads everything sent to 'human'). A message to one teammate wakes it so it acts on it (now if it's ready, else when its turn ends); use kind fyi for pure heads-ups that need no action. Broadcasts wake everyone only for kind question/answer/handoff. Put everything the recipient needs in one message.",
@@ -85,6 +85,8 @@ export async function runMcp() {
       depends_on: z.array(z.number().int()).optional(), supersedes: z.number().int().optional(), reply_to: z.number().int().optional(),
       cmd: z.string().optional(), cwd: z.string().optional(), folders: z.array(z.string()).optional(), lines: z.number().int().optional(),
       wake: z.boolean().optional(), on: z.boolean().optional(), peek: z.boolean().optional(), all: z.boolean().optional(),
+      squad: z.string().optional(), responsibility: z.string().optional(), agreements: z.string().optional(), captain: z.string().optional(),
+      members: z.array(z.string()).optional(), add: z.array(z.string()).optional(), remove: z.array(z.string()).optional(),
       existing: z.boolean().optional(), filter: z.string().optional(), code: z.string().optional().describe("register: the setup code from the user's prompt"), settings: z.record(z.string(), z.any()).optional() });
 
   await server.connect(new StdioServerTransport());

@@ -11,6 +11,7 @@ export const LEAD_ACTIONS = [
   "help", "register", "status", "brief", "teams", "inspect", "transcript", "activity", "thread", "inbox", "read",
   "send", "reply", "wake", "tasks", "task_add", "task_update", "decisions", "decide", "retract", "claims", "release_claim",
   "jobs", "job_start", "job_logs", "job_kill", "pause", "resume", "settings", "team_create", "join_prompt", "set_wake",
+  "squads", "squad_create", "squad_update", "squad_dissolve",
 ] as const;
 
 export const LEAD_HELP = `gang lead tool — you act for the user across all their gang teams. Call with {action, ...}.
@@ -23,6 +24,8 @@ Read (cheap first, drill down only as needed):
   activity {team?, limit?, kind?, agent?, before_id?}  readable feed lines (max 40)
   thread {id}                     a message and its replies
   inbox {all?}                    messages to the user (unread by default); read {ids?} marks them read
+  squads {team?}                  each squad: captain, members and their state, open tasks, offline members with work
+                                  waiting; plus agents in several squads and unaffiliated ones
   tasks {team?, filter?} · decisions {team?} · claims {team?} · jobs {team?} · job_logs {id, lines?}
 Act as the user (labeled "via lead" everywhere; agents treat it as the user for coordination):
   send {team?, to, body, kind?, reply_to?, wake?}   reply {id, body, wake?}   wake {team?, to, reason}
@@ -31,6 +34,9 @@ Act as the user (labeled "via lead" everywhere; agents treat it as the user for 
   decide {team?, title, body?, supersedes?}   retract {team?, id}   release_claim {team?, id}
   job_start {team?, cmd, cwd?, name?, owner?}   job_kill {id}
   pause {team?} · resume {team?} · settings {team?, settings?}   (settings without values = read)
+  squad_create {team?, name, responsibility?, agreements?, members?[], captain?}   (when the user asks; you may suggest a captain)
+  squad_update {team?, squad, name?, responsibility?, agreements?, captain?, add?[], remove?[]}  (captain "" = none)
+  squad_dissolve {team?, squad}   members are told quietly (no wake); their tasks and work stay as they are
   team_create {name, folders[]}   join_prompt {team?, name, role, existing?}  (hand the prompt to the user; never start agents)
   set_wake {on}                   wake this chat when something needs the user (default off)
 Rules: confirm with the user before anything big or irreversible (killing jobs, retracting decisions, pausing, assigning
@@ -91,6 +97,7 @@ export function leadAction(core: Core, jobs: Jobs, deps: { inspectAgent: Functio
           agents: core.agents(t.id).map(agentLine),
           open_tasks: tasks.filter((x) => !["done", "cancelled"].includes(x.status)).length,
           blocked_tasks: tasks.filter((x) => x.blocked_by.length && x.status !== "done").map((x) => `#${x.id} ${clip(x.title, 60)} waits on #${x.blocked_by.join(",#")}`),
+          ...(core.squads(t.id).length ? { squads: core.squads(t.id).map((q) => `${q.name}: ${q.members.join(", ")}${q.captain ? ` (captain ${q.captain})` : ""}`) } : {}),
           running_jobs: jobs.list(t.id).filter((j) => j.status === "running").map((j) => `#${j.id} ${j.owner}: ${clip(j.name, 50)} ${j.progress ?? ""}`),
         };
         const nw: any = {
@@ -159,6 +166,7 @@ export function leadAction(core: Core, jobs: Jobs, deps: { inspectAgent: Functio
       if (a.filter !== "all") list = list.filter((t) => !["done", "cancelled"].includes(t.status));
       return list.map((t) => `#${t.id} [${t.status}] ${t.title}${t.owner ? ` — ${t.owner}` : ""}${t.blocked_by.length ? ` (waits on #${t.blocked_by.join(",#")})` : ""}`);
     }
+    case "squads": { const b = core.squadBrief(teamOf(a.team)); return b.squads.length ? b : { ...b, hint: "No squads yet. squad_create sets one up when the user asks." }; }
     case "decisions": return core.decisions(teamOf(a.team)).map((d) => `#${d.id} ${d.title}${d.body ? `: ${clip(d.body, 200)}` : ""} (${d.decided_by})`);
     case "claims": return core.activeClaims(teamOf(a.team)).map((c) => `#${c.id} ${c.agent}: ${c.pattern}${c.note ? ` — ${c.note}` : ""} until ${new Date(c.expires).toLocaleTimeString()}`);
     case "jobs": return jobs.list(teamOf(a.team)).slice(0, 15).map((j) => `#${j.id} [${j.status}${j.exit_code != null ? ` exit ${j.exit_code}` : ""}] ${j.owner}: ${clip(j.name, 60)} ${j.progress ?? ""}`);
@@ -197,6 +205,9 @@ export function leadAction(core: Core, jobs: Jobs, deps: { inspectAgent: Functio
       case "pause": core.updateSettings(teamOf(a.team), { paused: true }); return "paused";
       case "resume": core.updateSettings(teamOf(a.team), { paused: false }); return "resumed";
       case "settings": return a.settings ? core.updateSettings(teamOf(a.team), a.settings) : core.settings(teamOf(a.team));
+      case "squad_create": { const q = core.createSquad(teamOf(a.team), { name: a.name, responsibility: a.responsibility, agreements: a.agreements, members: a.members, captain: a.captain }); return `created squad "${q.name}": ${q.members.join(", ")}${q.captain ? `, captain ${q.captain}` : ""}`; }
+      case "squad_update": { const q = core.updateSquad(teamOf(a.team), a.squad ?? a.id, { name: a.name, responsibility: a.responsibility, agreements: a.agreements, captain: a.captain, add: a.add, remove: a.remove }); return `squad "${q.name}": ${q.members.join(", ")}${q.captain ? `, captain ${q.captain}` : ""}`; }
+      case "squad_dissolve": { core.dissolveSquad(teamOf(a.team), a.squad ?? a.id); return "dissolved"; }
       case "team_create": { const t = core.createTeam(a.name, a.folders ?? [], "lead"); return { team: t.name, id: t.id, folders: JSON.parse(t.folders) }; }
       case "join_prompt": {
         const T = teamOf(a.team);

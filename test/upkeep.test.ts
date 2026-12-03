@@ -181,7 +181,8 @@ test("stepping in: your nudges from the logs are recognized, real requests aren'
   core.send(T, "impl-2", "reviewer-1", "please look", "question"); // reviewer-1 isn't on call → not delivered
   assert.equal(core.stepInStats(1)[0].wakes_missed, 0, "not missed yet: it may still get through");
   core.db.prepare("UPDATE wakes SET created=? WHERE to_agent='reviewer-1'").run(Date.now() - 31 * 60_000);
-  assert.equal(core.stepInStats(1)[0].wakes_missed, 1);
+  // summed over two days: backdating 31 min crosses midnight when the suite runs just after 00:00
+  assert.equal(core.stepInStats(2).reduce((n: number, d: any) => n + d.wakes_missed, 0), 1);
 });
 
 test("rollout parsing ignores everything but turn starts and usage-limit failures", () => {

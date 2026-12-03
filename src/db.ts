@@ -35,6 +35,10 @@ export interface Decision {
   id: number; team: string; title: string; body: string; decided_by: string; status: string;
   supersedes: number | null; created: number;
 }
+export interface Squad {
+  id: number; team: string; name: string; responsibility: string; agreements: string; captain: string | null;
+  status: "active" | "dissolved"; created: number; updated: number;
+}
 export interface Claim {
   id: number; team: string; agent: string; pattern: string; exclusive: number; note: string | null;
   created: number; expires: number; released: number | null;
@@ -155,6 +159,11 @@ export function openDb(path: string): DatabaseSync {
     id INTEGER PRIMARY KEY AUTOINCREMENT, team TEXT NOT NULL, agent TEXT NOT NULL, ts INTEGER NOT NULL,
     nudge TEXT, text TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS prompts_ts ON prompts(ts);`);
+  // v8: squads, named groups inside a team (membership never restricts who talks to whom)
+  db.exec(`CREATE TABLE IF NOT EXISTS squads (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, team TEXT NOT NULL, name TEXT NOT NULL, responsibility TEXT NOT NULL DEFAULT '',
+    agreements TEXT NOT NULL DEFAULT '', captain TEXT, status TEXT NOT NULL DEFAULT 'active', created INTEGER NOT NULL, updated INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS squad_members (squad_id INTEGER NOT NULL, agent TEXT NOT NULL, added INTEGER NOT NULL, PRIMARY KEY (squad_id, agent));`);
   return db;
 }
 

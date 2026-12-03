@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { homedir } from "node:os";
-import type { Agent, Claim, Decision, Lead, Message, Session, Status, Task, Team, Wake } from "./db.ts";
+import type { Agent, Claim, Decision, Lead, Message, Session, Squad, Status, Task, Team, Wake } from "./db.ts";
 import { randomUUID } from "node:crypto";
 import { stateOf, now, slug } from "./db.ts";
 import { projectFor } from "./paths.ts";
@@ -108,7 +108,8 @@ export class Core {
     return this.team(t.id)!;
   }
   deleteTeam(id: string) {
-    for (const t of ["agents", "claims", "tasks", "decisions", "messages", "wakes", "activity", "jobs"]) this.db.prepare(`DELETE FROM ${t} WHERE team=?`).run(id);
+    this.db.prepare("DELETE FROM squad_members WHERE squad_id IN (SELECT id FROM squads WHERE team=?)").run(id);
+    for (const t of ["agents", "claims", "tasks", "decisions", "messages", "wakes", "activity", "jobs", "squads"]) this.db.prepare(`DELETE FROM ${t} WHERE team=?`).run(id);
     this.db.prepare("DELETE FROM teams WHERE id=?").run(id);
   }
   settings(team: string): Settings {
@@ -297,9 +298,119 @@ export class Core {
 
   removeAgent(team: string, name: string) {
     this.db.prepare("DELETE FROM agents WHERE team=? AND name=?").run(team, name);
+    this.db.prepare("UPDATE squads SET captain=NULL WHERE team=? AND captain=?").run(team, name);
+    this.db.prepare("DELETE FROM squad_members WHERE agent=? AND squad_id IN (SELECT id FROM squads WHERE team=?)").run(name, team);
     for (const [k, i] of this.issues) if (i.agent === name && (i.team ?? team) === team) this.issues.delete(k);
     this.db.prepare("UPDATE claims SET released=? WHERE team=? AND agent=? AND released IS NULL").run(now(), team, name);
     this.activity(team, "remove", HUMAN, name, `removed ${name} from the team`);
+  }
+
+  // ---------- squads ----------
+  // Named groups inside a team, set up by the user (or their lead). Membership is context, never a restriction:
+  // anyone still messages anyone. The captain only coordinates (takes work addressed to the squad).
+  squads(team: string, all = false): (Squad & { members: string[] })[] {
+    const rows = this.db.prepare(`SELECT * FROM squads WHERE team=? ${all ? "" : "AND status='active'"} ORDER BY id`).all(team) as unknown as Squad[];
+    return rows.map((q) => ({ ...q, members: (this.db.prepare("SELECT agent FROM squad_members WHERE squad_id=? ORDER BY added, agent").all(q.id) as any[]).map((r) => r.agent) }));
+  }
+  squad(team: string, ref: string | number): Squad & { members: string[] } {
+    const q = this.squads(team).find((x) => x.id === Number(ref) || x.name.toLowerCase() === String(ref).trim().toLowerCase());
+    if (!q) throw new Error(`no squad "${ref}". Squads: ${this.squads(team).map((x) => x.name).join(", ") || "(none)"}`);
+    return q;
+  }
+  squadsOf(team: string, agent: string) { return this.squads(team).filter((q) => q.members.includes(agent)); }
+  private squadAgents(team: string, names: string[] = []) {
+    const clean = [...new Set(names.map((n) => String(n).trim()).filter(Boolean))];
+    const bad = clean.filter((n) => !this.agent(team, n));
+    if (bad.length) throw new Error(`no agent ${bad.map((n) => `"${n}"`).join(", ")} in this team. Known: ${this.agents(team).map((a) => a.name).join(", ") || "(none)"}`);
+    return clean;
+  }
+  /** Tell agents about a squad change: a quiet note from the user (never wakes), so they see it at their next turn. */
+  private squadNote(team: string, names: string[], text: string) {
+    for (const n of new Set(names)) if (this.agent(team, n)) this.send(team, HUMAN, n, text, "fyi", null, { wake: false });
+  }
+  private squadSummary(q: Squad & { members: string[] }) {
+    return `squad "${q.name}"${q.responsibility ? ` (${q.responsibility})` : ""}: ${q.members.join(", ") || "no members"}` +
+      `${q.captain ? `; captain ${q.captain}, appointed by the user to coordinate the squad's work` : ""}` +
+      `${q.agreements ? `. Working agreements: ${q.agreements}` : ""}. Being in a squad doesn't limit who you work with.`;
+  }
+  createSquad(team: string, p: { name: string; responsibility?: string; agreements?: string; members?: string[]; captain?: string | null }) {
+    const name = String(p.name ?? "").trim();
+    if (!name) throw new Error("squad name is required");
+    if (this.squads(team).some((q) => q.name.toLowerCase() === name.toLowerCase())) throw new Error(`a squad named "${name}" already exists`);
+    const members = this.squadAgents(team, p.members);
+    const captain = p.captain ? this.squadAgents(team, [p.captain])[0] : null;
+    if (captain && !members.includes(captain)) members.unshift(captain);
+    const t = now();
+    const id = Number(this.db.prepare("INSERT INTO squads (team, name, responsibility, agreements, captain, status, created, updated) VALUES (?,?,?,?,?,'active',?,?)")
+      .run(team, name, p.responsibility?.trim() ?? "", p.agreements?.trim() ?? "", captain, t, t).lastInsertRowid);
+    for (const m of members) this.db.prepare("INSERT OR IGNORE INTO squad_members (squad_id, agent, added) VALUES (?,?,?)").run(id, m, t);
+    const q = this.squad(team, id);
+    this.activity(team, "squad", HUMAN, null, `set up ${this.squadSummary(q).replace(/ Being in a squad.*$/, "")}`, id);
+    this.squadNote(team, members, `The user put you in ${this.squadSummary(q)}`);
+    return q;
+  }
+  updateSquad(team: string, ref: string | number, p: { name?: string; responsibility?: string; agreements?: string;
+    captain?: string | null; add?: string[]; remove?: string[] }) {
+    const q = this.squad(team, ref);
+    const changes: string[] = [];
+    const set = (col: string, v: any) => this.db.prepare(`UPDATE squads SET ${col}=?, updated=? WHERE id=?`).run(v, now(), q.id);
+    if (p.name !== undefined && p.name.trim() && p.name.trim() !== q.name) {
+      if (this.squads(team).some((x) => x.id !== q.id && x.name.toLowerCase() === p.name!.trim().toLowerCase())) throw new Error(`a squad named "${p.name.trim()}" already exists`);
+      set("name", p.name.trim()); changes.push(`renamed to "${p.name.trim()}"`);
+    }
+    if (p.responsibility !== undefined && p.responsibility.trim() !== q.responsibility) { set("responsibility", p.responsibility.trim()); changes.push(`responsibility: ${p.responsibility.trim() || "(none)"}`); }
+    if (p.agreements !== undefined && p.agreements.trim() !== q.agreements) { set("agreements", p.agreements.trim()); changes.push(`working agreements: ${p.agreements.trim() || "(none)"}`); }
+    const add = this.squadAgents(team, p.add).filter((n) => !q.members.includes(n));
+    const remove = (p.remove ?? []).map((n) => String(n).trim()).filter((n) => q.members.includes(n));
+    let captain = q.captain;
+    if (p.captain !== undefined) {
+      const c = p.captain ? this.squadAgents(team, [p.captain])[0] : null;
+      if (c !== q.captain) { captain = c; set("captain", c); changes.push(c ? `captain is now ${c} (appointed by the user)` : "no captain now"); }
+      if (c && !q.members.includes(c) && !add.includes(c)) add.push(c);
+    }
+    if (captain && remove.includes(captain)) { set("captain", null); changes.push(`no captain now (${captain} left)`); captain = null; }
+    const t = now();
+    for (const m of add) this.db.prepare("INSERT OR IGNORE INTO squad_members (squad_id, agent, added) VALUES (?,?,?)").run(q.id, m, t);
+    for (const m of remove) this.db.prepare("DELETE FROM squad_members WHERE squad_id=? AND agent=?").run(q.id, m);
+    if (add.length) changes.push(`joined: ${add.join(", ")}`);
+    if (remove.length) changes.push(`left: ${remove.join(", ")}`);
+    if (!changes.length) return q;
+    const next = this.squad(team, q.id);
+    this.activity(team, "squad", HUMAN, null, `squad "${next.name}": ${changes.join("; ")}`, q.id);
+    const stay = next.members.filter((m) => !add.includes(m));
+    if (add.length) this.squadNote(team, add, `The user put you in ${this.squadSummary(next)}`);
+    if (remove.length) this.squadNote(team, remove, `The user took you out of squad "${next.name}".`);
+    const others = changes.filter((c) => !c.startsWith("joined") && !c.startsWith("left"));
+    if (stay.length && (others.length || add.length || remove.length))
+      this.squadNote(team, stay, `The user changed squad "${next.name}": ${changes.join("; ")}.`);
+    return next;
+  }
+  dissolveSquad(team: string, ref: string | number) {
+    const q = this.squad(team, ref);
+    this.db.prepare("UPDATE squads SET status='dissolved', updated=? WHERE id=?").run(now(), q.id);
+    this.activity(team, "squad", HUMAN, null, `dissolved squad "${q.name}"`, q.id);
+    this.squadNote(team, q.members, `The user dissolved squad "${q.name}". Your tasks and work stay as they are.`);
+  }
+  /** A compact, derived picture of each squad: who, their states, open work, blockers, work waiting on offline members. */
+  squadBrief(team: string) {
+    const agents = this.agents(team);
+    const tasks = this.tasks(team).filter((t) => !["done", "cancelled"].includes(t.status));
+    const squads = this.squads(team);
+    const out = squads.map((q) => {
+      const ms = q.members.map((n) => agents.find((a) => a.name === n)).filter(Boolean) as Agent[];
+      const mine = tasks.filter((t) => t.owner && q.members.includes(t.owner));
+      const waiting = ms.filter((a) => stateOf(a) === "offline" && (this.unread(team, a.name).length || mine.some((t) => t.owner === a.name)));
+      return {
+        squad: q.name, ...(q.responsibility ? { responsibility: q.responsibility } : {}), captain: q.captain ?? "(none)",
+        members: ms.map((a) => `${a.name} ${stateOf(a)}${a.status_text ? ` — ${oneLine(a.status_text, 70)}` : ""}`),
+        open_tasks: mine.map((t) => `#${t.id} [${t.status}] ${oneLine(t.title, 60)} — ${t.owner}${t.blocked_by.length ? ` (waits on #${t.blocked_by.join(",#")})` : ""}`),
+        ...(waiting.length ? { offline_with_work: waiting.map((a) => `${a.name}: ${this.reconnectHint(a)}`) } : {}),
+      };
+    });
+    const inSquad = new Set(squads.flatMap((q) => q.members));
+    const loose = agents.filter((a) => !inSquad.has(a.name)).map((a) => a.name);
+    const multi = agents.filter((a) => squads.filter((q) => q.members.includes(a.name)).length > 1).map((a) => `${a.name}: ${squads.filter((q) => q.members.includes(a.name)).map((q) => q.name).join(", ")}`);
+    return { squads: out, ...(multi.length ? { in_several: multi } : {}), ...(loose.length ? { unaffiliated: loose } : {}) };
   }
 
   // ---------- messages ----------
@@ -730,6 +841,11 @@ export class Core {
     const team = this.team(a.team);
     const parts = [`[gang] You are ${a.name} (${a.role}) on team "${team?.name ?? a.team}".`];
     if (mates.length) parts.push(`Teammates: ${mates.map((m) => `${m.name} (${m.role}, ${stateOf(m)})`).join(", ")}.`);
+    const squads = this.squadsOf(a.team, a.name);
+    if (squads.length) parts.push(`Your squads (set up by the user):\n${squads.map((q) => `- ${q.name}${q.responsibility ? `: ${oneLine(q.responsibility, 160)}` : ""}. ` +
+      `Members: ${q.members.map((n) => n === a.name ? "you" : n).join(", ")}.` +
+      `${q.captain ? q.captain === a.name ? " You're its captain, appointed by the user: you take work addressed to the squad and coordinate it (who does what, unblocking), not technical calls for others." : ` Captain: ${q.captain}, appointed by the user to coordinate the squad's work.` : ""}` +
+      `${q.agreements ? ` Working agreements: ${oneLine(q.agreements, 240)}` : ""}`).join("\n")}\nSquads are context, not walls: message anyone directly, including outside your squads.`);
     if (decisions.length) parts.push(`Team decisions in effect — follow these:\n${decisions.map((d) => `- #${d.id} ${d.title}${d.body ? `: ${oneLine(d.body, 160)}` : ""}`).join("\n")}`);
     if (myTasks.length) parts.push(`Your open tasks:\n${myTasks.map((t) => `- #${t.id} [${t.status}] ${t.title}${t.blocked_by.length ? ` (blocked by #${t.blocked_by.join(", #")})` : ""}`).join("\n")}`);
     if (claims.length) parts.push(`Files claimed by teammates (ask before editing):\n${claims.map((c) => `- ${short(c.pattern)} — ${c.agent}${c.note ? ` (${c.note})` : ""}`).join("\n")}`);

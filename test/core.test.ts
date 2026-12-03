@@ -678,3 +678,65 @@ test("Dec 2: an agent replying to \"lead\" reaches the user (and so the lead), i
   const m = core.send(T, "planner", "lead", "final handoff");
   assert.equal(m.to_agent, "human");
 });
+
+test("squads: create, context, quiet notes, update, dissolve, cleanup", () => {
+  const { core, T } = setup();
+  core.register({ team: T, name: "rev", role: "reviewer", runtime: "claude", cwd: "/repo", session_id: "s-rev" });
+  assert.throws(() => core.createSquad(T, { name: "x", members: ["nobody"] }), /no agent "nobody"/);
+  const q = core.createSquad(T, { name: "eval", responsibility: "the eval pipeline", agreements: "rev reviews every change", members: ["impl"], captain: "planner" });
+  assert.deepEqual(q.members.sort(), ["impl", "planner"], "captain joins automatically");
+  assert.throws(() => core.createSquad(T, { name: "EVAL" }), /already exists/);
+  // members hear about it quietly: an fyi from the user, no wake
+  const note = core.unread(T, "impl").at(-1)!;
+  assert.equal(note.kind, "fyi"); assert.match(note.body, /captain planner, appointed by the user/);
+  assert.equal(core.db.prepare("SELECT COUNT(*) n FROM wakes WHERE to_agent='impl'").get().n, 0);
+  assert.equal(core.unread(T, "rev").length, 0, "non-members aren't told");
+  // context: members see their squad and captain; the captain sees its role; non-members see nothing
+  assert.match(core.briefing(core.agent(T, "impl")!), /Your squads \(set up by the user\):\n- eval: the eval pipeline\. Members: you, planner\. Captain: planner/);
+  assert.match(core.briefing(core.agent(T, "planner")!), /You're its captain, appointed by the user/);
+  assert.match(core.briefing(core.agent(T, "impl")!), /not walls: message anyone directly/);
+  assert.doesNotMatch(core.briefing(core.agent(T, "rev")!), /squad/i);
+  // overlapping membership and the derived brief
+  core.createSquad(T, { name: "review", members: ["rev", "impl"] });
+  core.addTask(T, "planner", { title: "wire the scorer", owner: "impl" });
+  let b = core.squadBrief(T);
+  assert.equal(b.squads.length, 2);
+  assert.match(b.squads[0].open_tasks.join(), /wire the scorer — impl/);
+  assert.deepEqual(b.in_several, ["impl: eval, review"]);
+  assert.equal(b.unaffiliated, undefined);
+  // update: captain change, membership; the old captain leaving clears it
+  const u = core.updateSquad(T, "eval", { captain: "impl", add: ["rev"], remove: ["planner"] });
+  assert.equal(u.captain, "impl"); assert.deepEqual(u.members.sort(), ["impl", "rev"]);
+  assert.match(core.unread(T, "planner").at(-1)!.body, /took you out of squad "eval"/);
+  assert.match(core.unread(T, "impl").at(-1)!.body, /captain is now impl \(appointed by the user\)/);
+  assert.deepEqual(core.squadBrief(T).unaffiliated, ["planner"]);
+  const v = core.updateSquad(T, "eval", { remove: ["impl"] });
+  assert.equal(v.captain, null);
+  // removing an agent from the team drops it from squads
+  core.removeAgent(T, "rev");
+  assert.deepEqual(core.squad(T, "eval").members, []);
+  // dissolve: gone from lists and context, kept in history
+  core.dissolveSquad(T, "review");
+  assert.equal(core.squads(T).length, 1);
+  assert.equal(core.squads(T, true).length, 2);
+  assert.doesNotMatch(core.briefing(core.agent(T, "impl")!), /squad/i);
+  assert.match(core.unread(T, "impl").at(-1)!.body, /dissolved squad "review"/);
+  assert.ok(acts(core, T).some((r: any) => /dissolved squad "review"/.test(r.text)));
+  core.deleteTeam(T);
+  assert.equal(core.db.prepare("SELECT COUNT(*) n FROM squads").get().n, 0);
+});
+
+test("lead: squad actions are labeled via the lead and show in brief and squads", () => {
+  const { core, T, l, run } = leadSetup();
+  core.approveLead(l.id);
+  assert.match(run("squads").hint, /No squads yet/);
+  assert.match(run("squad_create", { name: "eval", responsibility: "evals", members: ["impl"], captain: "planner" }), /created squad "eval": .*captain planner/);
+  const note = core.unread(T, "impl").at(-1)!;
+  assert.equal(core.senderLabel(note as any), 'the user (via their lead; reply to "human")');
+  assert.match(run("squad_update", { squad: "eval", captain: "" }), /^squad "eval": [^,]*, [^,]*$/);
+  const b = run("squads");
+  assert.equal(b.squads[0].captain, "(none)");
+  assert.match(run("brief").teams[0].squads[0], /^eval: /);
+  assert.equal(run("squad_dissolve", { squad: "eval" }), "dissolved");
+  assert.equal(core.squads(T).length, 0);
+});

@@ -53,6 +53,14 @@ Everything goes through one MCP tool, `lead`, with an `action` argument.
 - **Never start agents.** For a new agent, use `join_prompt` and give the user the prompt to paste into a new or
   existing Codex / Claude session.
 
+## Squads
+- Squads are named groups inside a team (a responsibility, optional working agreements, an optional captain). Set them
+  up, change or dissolve them only when the user asks: `squad_create`, `squad_update`, `squad_dissolve`. You may
+  recommend a captain, but the user decides. `squads` gives a short briefing per squad; use it when the user asks how a
+  squad is doing.
+- Membership never restricts anything: keep messaging agents directly. A captain coordinates the squad's work, not
+  technical calls, and routine messages don't go through it.
+
 ## Following through (be proactive)
 - When you hand an agent something (`send`, `reply`, `wake`, `task_add` with an owner), **end your turn**. gang keeps
   you listening and wakes you with a `[gang] Follow-up on work you delegated` note when there's a real result:

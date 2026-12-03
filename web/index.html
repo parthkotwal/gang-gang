@@ -59,6 +59,10 @@
   .empty { color: var(--muted); padding: 10px 0; }
 
   /* agents */
+  .squad { margin: 0 0 14px; }
+  .squad .sh { display: flex; align-items: baseline; gap: 8px; margin: 0 0 8px; flex-wrap: wrap; }
+  .squad .sh b { font-size: 13px; }
+  .squad .sh .resp { color: var(--muted); font-size: 12px; }
   .agents { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
   .card { border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px; border-top: 3px solid var(--asleep); background: var(--panel); }
   .card.working { border-top-color: var(--working); } .card.on_call { border-top-color: var(--oncall); } .card.waiting_permission { border-top-color: var(--perm); }
@@ -434,7 +438,7 @@ function onboardingHtml() {
     </ol></div>`;
 }
 
-function agentCard(a) {
+function agentCard(a, inSquad) {
   const [label, cls, tip] = a.limited_until
     ? (a.limited_until > S.now ? [`Out of usage until ${resetAt(a.limited_until)}`, "s-waiting_permission", "Its app's plan limit stopped its turn. Gang tells you when it resets; then type “continue” in its chat."]
       : ["Limit reset · needs you", "s-waiting_permission", "Its usage limit has reset. Type anything (e.g. “continue”) in its chat to resume it."])
@@ -443,6 +447,7 @@ function agentCard(a) {
   const claims = S.claims.filter((c) => c.agent === a.name);
   const jobs = S.jobs.filter((j) => j.owner === a.name && j.status === "running");
   const folders = (a.folders || []).map(base).join(", ");
+  const also = inSquad ? (S.squads || []).filter((q) => q.id !== inSquad.id && q.members.includes(a.name)).map((q) => q.name) : [];
   return `<div class="card ${a.status}">
     <div class="head">${avatar(a.name)}<div class="who">
       <div class="row" style="gap:6px"><span class="name">${esc(a.name)}</span><span class="muted small">${esc(a.role)}</span></div>
@@ -450,6 +455,8 @@ function agentCard(a) {
       <span class="status ${cls}" title="${esc(tip)}"><span class="dot"></span>${label}</span></div>
     <div class="tags">
       <span class="tag" title="App"><b>${esc(appLabel(a))}</b></span>
+      ${inSquad && inSquad.captain === a.name ? `<span class="tag" title="Captain of ${esc(inSquad.name)}">★ captain</span>` : ""}
+      ${also.length ? `<span class="tag" title="Also in these squads">also in ${esc(also.join(", "))}</span>` : ""}
       ${a.model ? `<span class="tag" title="Model / effort">${esc(a.model)}${a.effort ? ` · ${esc(a.effort)}` : ""}</span>` : ""}
       ${a.branch ? `<span class="tag" title="Git branch">⎇ ${esc(a.branch)}</span>` : ""}
       ${folders ? `<span class="tag" title="${esc((a.folders || []).join("\n"))}">📁 ${esc(folders)}</span>` : ""}
@@ -475,12 +482,60 @@ function agentCard(a) {
     </div></div>`;
 }
 
+// Squads group the cards; an agent in several squads shows in each, one in none under "Not in a squad".
+function agentsBySquad() {
+  const squads = S.squads || [];
+  if (!squads.length) return `<div class="agents">${S.agents.map((a) => agentCard(a)).join("")}</div>`;
+  const inAny = new Set(squads.flatMap((q) => q.members));
+  const group = (q) => {
+    const ms = q.members.map(agentByName).filter(Boolean);
+    const waiting = ms.filter((a) => !["working", "on_call", "waiting_permission"].includes(a.status) &&
+      (a.unread || S.tasks.some((t) => t.owner === a.name && !["done", "cancelled"].includes(t.status))));
+    return `<div class="squad"><div class="sh"><b>${esc(q.name)}</b>${q.responsibility ? `<span class="resp">${esc(q.responsibility)}</span>` : ""}
+      ${q.captain ? `<span class="tag" title="Appointed to coordinate the squad's work">★ captain ${esc(q.captain)}</span>` : ""}
+      ${waiting.length ? `<span class="tag" style="color:var(--perm)" title="Offline with unread messages or open tasks">${waiting.map((a) => esc(a.name)).join(", ")} offline with work waiting</span>` : ""}
+      <span class="grow"></span><button class="small ghost" onclick="openSquad(${q.id})">Edit</button></div>
+      ${q.agreements ? `<div class="small muted" style="margin:-4px 0 8px">Agreements: ${esc(q.agreements)}</div>` : ""}
+      <div class="agents">${ms.map((a) => agentCard(a, q)).join("") || `<div class="faint small">No members.</div>`}</div></div>`;
+  };
+  const loose = S.agents.filter((a) => !inAny.has(a.name));
+  return squads.map(group).join("") + (loose.length ? `<div class="squad"><div class="sh"><b>Not in a squad</b></div><div class="agents">${loose.map((a) => agentCard(a)).join("")}</div></div>` : "");
+}
+
+function openSquad(id) {
+  const q = (S.squads || []).find((x) => x.id === id) || { name: "", responsibility: "", agreements: "", captain: null, members: [] };
+  openDialog(id ? `Squad “${q.name}”` : "New squad", `<div class="stack">
+    <div><label class="field">Name</label><input id="qName" style="width:100%" value="${esc(q.name)}" placeholder="e.g. eval-pipeline"></div>
+    <div><label class="field">Responsibility</label><input id="qResp" style="width:100%" value="${esc(q.responsibility)}" placeholder="what this squad owns"></div>
+    <div><label class="field">Working agreements <span class="faint">(optional)</span></label><textarea id="qAgree" rows="2" style="width:100%" placeholder="e.g. every change gets a review from reviewer-1 before it's done">${esc(q.agreements)}</textarea></div>
+    <div><label class="field">Members</label><div class="row" style="flex-wrap:wrap;gap:10px">${S.agents.map((a) =>
+      `<label class="small row" style="gap:4px"><input type="checkbox" class="qMem" value="${esc(a.name)}" ${q.members.includes(a.name) ? "checked" : ""}> ${esc(a.name)}</label>`).join("")}</div></div>
+    <div><label class="field">Captain <span class="faint">(optional · coordinates the squad's work, not technical calls)</span></label>
+      <select id="qCap"><option value="">No captain</option>${S.agents.map((a) => `<option ${q.captain === a.name ? "selected" : ""} value="${esc(a.name)}">${esc(a.name)}</option>`).join("")}</select></div>
+    <div class="small muted">Squads are context, not walls: members still message anyone. Each agent hears about the change quietly at its next turn (nothing wakes).</div>
+    <div class="row">${id ? `<button class="ghost" onclick="dissolveSquad(${id})">Dissolve</button>` : ""}<span class="grow"></span><button class="primary" onclick="saveSquad(${id || 0})">${id ? "Save" : "Create"}</button></div></div>`);
+}
+async function saveSquad(id) {
+  const members = [...document.querySelectorAll(".qMem:checked")].map((x) => x.value);
+  const body = { name: $("qName").value, responsibility: $("qResp").value, agreements: $("qAgree").value, captain: $("qCap").value || null };
+  if (id) {
+    const q = S.squads.find((x) => x.id === id);
+    await api("/api/squad/update", { id, ...body, add: members.filter((m) => !q.members.includes(m)), remove: q.members.filter((m) => !members.includes(m)) });
+  } else await api("/api/squad/create", { ...body, members });
+  dlg.close(); toast(id ? "Squad updated" : "Squad created"); refresh();
+}
+async function dissolveSquad(id) {
+  const q = S.squads.find((x) => x.id === id);
+  if (!confirm(`Dissolve squad “${q.name}”? Its members' tasks and work stay as they are.`)) return;
+  await api("/api/squad/dissolve", { id }); dlg.close(); toast("Squad dissolved"); refresh();
+}
+
 function overviewHtml() {
-  const agents = S.agents.length ? `<div class="agents">${S.agents.map(agentCard).join("")}</div>`
+  const agents = S.agents.length ? agentsBySquad()
     : `<div class="empty">No one's in the gang yet. <button class="primary small" onclick="openAddAgent()">＋ Add agent</button></div>`;
-  const kinds = [["message", "Messages"], ["wake", "Wakes"], ["finding", "Findings"], ["task", "Tasks"], ["decision", "Decisions"], ["job", "Jobs"], ["claim", "Files"], ["approval", "Approvals"], ["guardrail", "Guardrails"], ["status", "Status"]];
+  const kinds = [["message", "Messages"], ["wake", "Wakes"], ["finding", "Findings"], ["task", "Tasks"], ["decision", "Decisions"], ["job", "Jobs"], ["claim", "Files"], ["squad", "Squads"], ["approval", "Approvals"], ["guardrail", "Guardrails"], ["status", "Status"]];
   return `<div class="grid2"><div>
-      <section class="panel"><h2>Agents <span class="grow"></span></h2>${agents}</section>
+      <section class="panel"><h2>Agents <span class="grow"></span>${S.agents.length ? `<button class="small ghost" onclick="openSquad()" title="A named group of agents with a responsibility and, optionally, a captain who coordinates its work">＋ Squad</button>` : ""}</h2>${agents}</section>
       <section class="panel"><h2>Message the team</h2>
         <div class="row" style="align-items:flex-start">
           <select id="cTo">${["*", ...S.agents.map((a) => a.name)].map((n) => `<option value="${esc(n)}">${n === "*" ? "Everyone" : esc(n)}</option>`).join("")}</select>

@@ -88,6 +88,10 @@ This creates a team for the folder and opens the dashboard on **Add agent**. For
 
 The agent registers itself and appears on the dashboard. Two agents is plenty to start: a planner and an implementer.
 
+Once you have several agents, you can group them into **squads** (Agents → **＋ Squad**, or ask your lead): a name,
+what the squad owns, optional working agreements, and optionally a captain who coordinates its work. It's context, not
+a wall: agents still talk to anyone. Each member hears about it quietly at its next turn.
+
 ## 5. Your lead (optional, recommended)
 
 The lead is one more chat, in any folder, that sits above all your teams. You talk to it instead of the dashboard:

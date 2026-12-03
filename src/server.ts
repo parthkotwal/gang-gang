@@ -122,6 +122,8 @@ export function createHub(opts: { dbPath?: string; notify?: (t: string, b: strin
     const T = me.team;
     switch (tool) {
       case "team": return { you: me.name, team: core.team(T)?.name, on_hold: core.holdReason(T), agents: teamView(T),
+        ...(core.squads(T).length ? { squads: core.squads(T).map((q) => ({ name: q.name, responsibility: q.responsibility || undefined, captain: q.captain ?? undefined,
+          members: q.members, agreements: q.agreements || undefined, yours: q.members.includes(me.name) || undefined })) } : {}),
         open_tasks: core.tasks(T).filter((t) => t.status !== "done" && t.status !== "cancelled").map((t) => ({ id: t.id, title: t.title, status: t.status, owner: t.owner, blocked_by: t.blocked_by })),
         decisions: core.decisions(T).map((d) => ({ id: d.id, title: d.title })),
         running_jobs: jobs.list(T).filter((j) => j.status === "running").map((j) => ({ id: j.id, owner: j.owner, name: j.name, progress: j.progress })) };
@@ -205,6 +207,7 @@ export function createHub(opts: { dbPath?: string; notify?: (t: string, b: strin
       tasks: core.tasks(T),
       decisions: core.decisions(T, true),
       claims: core.activeClaims(T),
+      squads: T ? core.squads(T) : [],
       human: { messages: humanMsgs, unread: (humanMsgs as any[]).filter((m) => !m.read_at).length },
       needs: (() => { const n = core.needsYou(); return { limited: n.limited.filter((x) => x.team === T), stuck: n.stuck.filter((x: any) => x.team === T), issues: n.issues.filter((i: any) => !i.team || i.team === T) }; })(),
     };
@@ -306,6 +309,9 @@ export function createHub(opts: { dbPath?: string; notify?: (t: string, b: strin
             if (a && w) { core.waiters.delete(a.session_id!); w.resolve(null); core.setStatus(a, "asleep"); }
             return send(res, 200, { ok: !!w });
           }
+          case "/api/squad/create": return send(res, 200, core.createSquad(T, b));
+          case "/api/squad/update": return send(res, 200, core.updateSquad(T, b.id, b));
+          case "/api/squad/dissolve": core.dissolveSquad(T, b.id); return send(res, 200, { ok: true });
           case "/api/task/add": return send(res, 200, core.addTask(T, HUMAN, b));
           case "/api/task/update": return send(res, 200, core.updateTask(T, HUMAN, Number(b.id), b));
           case "/api/decision/add": return send(res, 200, core.decide(T, HUMAN, b.title, b.body ?? "", b.supersedes ?? null));
