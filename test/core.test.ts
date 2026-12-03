@@ -740,3 +740,48 @@ test("lead: squad actions are labeled via the lead and show in brief and squads"
   assert.equal(run("squad_dissolve", { squad: "eval" }), "dissolved");
   assert.equal(core.squads(T).length, 0);
 });
+
+test("leads per team: own approval, routing, and a tool scoped to the lead's team", () => {
+  const { core, T } = setup();
+  core.leadBatchMs = 0;
+  const jobs = new Jobs(core);
+  const O = core.createTeam("Other", ["/other"]).id;
+  core.register({ team: O, name: "solo", role: "implementer", runtime: "claude", cwd: "/other", session_id: "s-solo" });
+  const C = core.createTeam("Third", ["/third"]).id;
+  core.register({ team: C, name: "c1", role: "planner", runtime: "claude", cwd: "/third", session_id: "s-c1" });
+  // the original lead (no team) covers every team; a lead set up with a team's code leads only that team
+  const wide = core.approveLead(core.registerLead({ name: "lead", runtime: "codex", cwd: "/", session_id: "s-wide" }).id);
+  assert.equal(wide.team, null);
+  const a = core.registerLead({ name: "lead", runtime: "claude", cwd: "/", session_id: "s-la", code: core.newLeadCode("Bench") });
+  assert.equal(a.status, "approved"); assert.equal(a.team, T);
+  const b = core.registerLead({ name: "lead", runtime: "claude", cwd: "/", session_id: "s-lb", code: core.newLeadCode(O) });
+  assert.equal(core.lead(wide.id)!.status, "approved", "a team's lead doesn't replace the gang-wide one");
+  assert.equal(core.leadFor(T)!.id, a.id); assert.equal(core.leadFor(O)!.id, b.id); assert.equal(core.leadFor(C)!.id, wide.id);
+  assert.deepEqual(core.leadTeams(core.lead(wide.id)!), [C]);
+  // a second lead for Bench replaces only Bench's
+  const a2 = core.registerLead({ name: "lead2", runtime: "claude", cwd: "/", session_id: "s-la2", code: core.newLeadCode(T) });
+  assert.equal(core.lead(a.id)!.status, "revoked"); assert.equal(core.lead(b.id)!.status, "approved");
+  // what agents tell the user goes to their own team's lead
+  core.send(T, "impl", "human", "bench result", "msg");
+  core.send(O, "solo", "human", "other result", "msg");
+  assert.match(core.followupText(a2.id, false) ?? "", /bench result/); assert.doesNotMatch(core.followupText(a2.id, false) ?? "", /other result/);
+  assert.match(core.followupText(b.id, false) ?? "", /other result/);
+  assert.equal(core.followupText(wide.id, false), null);
+  // the per-message notice and roster only cover the lead's team
+  const n = core.leadNotice(core.lead(b.id)!) ?? "";
+  assert.match(n, /Other: /); assert.doesNotMatch(n, /Bench: |Third: /);
+  // the lead tool: team defaults to its own; others are refused; brief and inbox show only its team
+  const deps = { inspectAgent: () => ({ events: [] }), joinPrompt: (p: any) => `join ${p.team} as ${p.name}` };
+  const run = (l: any, action: string, x: any = {}) => leadAction(core, jobs, deps, core.lead(l.id)!, action, x);
+  assert.match(run(b, "status").leads, /team Other/);
+  assert.deepEqual(run(b, "teams").map((t: any) => t.team), ["Other"]);
+  assert.throws(() => run(b, "send", { team: "Bench", to: "impl", body: "hi" }), /lead for team "Other" only/);
+  assert.throws(() => run(wide, "tasks", { team: "Bench" }), /has its own lead/);
+  assert.ok(run(b, "send", { to: "solo", body: "go" }).sent);
+  assert.deepEqual(run(b, "brief").teams.map((t: any) => t.team), ["Other"]);
+  const inbox = run(b, "inbox", { all: true });
+  assert.ok(inbox.some((x: string) => /other result/.test(x))); assert.ok(!inbox.some((x: string) => /bench result/.test(x)));
+  const bench = core.db.prepare("SELECT id FROM messages WHERE body='bench result'").get() as any;
+  assert.throws(() => run(b, "thread", { id: bench.id }), /another team's lead/);
+  assert.throws(() => run(b, "team_create", { name: "X", folders: [] }), /you lead one team/);
+});

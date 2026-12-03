@@ -76,7 +76,7 @@ export async function runMcp() {
   tool("claims", "List active file claims in the team.", {});
 
   tool("lead", "ONLY for the user's own lead agent (their assistant above all gang teams), and only if the user asked you to be it. " +
-    "Briefings on all agents and acting as the user. Start with action \"register\", then \"help\" for the full action list.",
+    "Briefings on the agents of the team it leads, and acting as the user there. Start with action \"register\", then \"help\" for the full action list.",
     { action: z.enum(LEAD_ACTIONS as unknown as [string, ...string[]]), team: z.string().optional(), agent: z.string().optional(),
       to: z.string().optional(), body: z.string().optional(), reason: z.string().optional(), id: z.number().int().optional(),
       ids: z.array(z.number().int()).optional(), name: z.string().optional(), role: z.string().optional(), title: z.string().optional(),

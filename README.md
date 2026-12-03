@@ -93,13 +93,17 @@ Afterwards, run `gang up` in any project folder to start a team there.
 - `gang autostart off` turns off the login item, and `gang uninstall` removes everything (the DB is kept).
 
 ## Your lead 🤙
-Your **lead** is your own assistant chat (Claude or Codex, any folder) that sits above every team. Ask it "anything need
-me?" or "tell impl-1 to rerun with 8192" and it handles it, with no copying between the dashboard and the chat.
-- **Set up:** run `gang lead prompt` (or click "☆ Set up your lead" in the dashboard) and paste the prompt into that chat.
-  The prompt carries a one-time setup code, so the chat is your lead as soon as it reads it. A chat that registers
-  without a code (an old prompt, or one used twice) waits for you to approve it from the purple banner or with
-  `gang lead approve`. Only one lead is active at a time; `gang lead revoke` removes it.
-- **One `lead` tool:** it has the same powers as you in the dashboard (read everything; message, wake, tasks, decisions,
+Your **lead** is your own assistant chat (Claude or Codex, any folder) for one team. Ask it "anything need me?" or
+"tell impl-1 to rerun with 8192" and it handles it, with no copying between the dashboard and the chat.
+- **One per team:** each team (project) can have its own lead. A lead sees and acts on its own team only, and what
+  that team's agents tell you goes to that lead. Its `team` argument defaults to its own team, and other teams are
+  refused. A lead set up without a team covers every team that has no lead of its own.
+- **Set up:** run `gang lead prompt --team <team>` (or, in the dashboard with that team selected, click "☆ Set up a
+  lead") and paste the prompt into that chat. The prompt carries a one-time setup code, so the chat is that team's lead
+  as soon as it reads it. A chat that registers without a code (an old prompt, or one used twice) waits for you to
+  approve it from the purple banner or with `gang lead approve`. A new lead for a team replaces only that team's lead;
+  `gang lead revoke --team <team>` removes it.
+- **One `lead` tool:** for its team, it has the same powers as you in the dashboard (read everything; message, wake, tasks, decisions,
   pause, settings, jobs, join prompts). Responses are compact: `brief` returns only what changed since the last brief,
   plus anything waiting on you. The `gang-lead` skill (linked into `~/.claude/skills` and `~/.codex/skills`) teaches it
   to stay lean and confirm big actions.

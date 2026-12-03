@@ -14,7 +14,8 @@ export const LEAD_ACTIONS = [
   "squads", "squad_create", "squad_update", "squad_dissolve",
 ] as const;
 
-export const LEAD_HELP = `gang lead tool — you act for the user across all their gang teams. Call with {action, ...}.
+export const LEAD_HELP = `gang lead tool — you act for the user on the gang team you lead (or, as the gang-wide lead, on every team
+without a lead of its own; action "status" says which). team defaults to yours. Call with {action, ...}.
 Read (cheap first, drill down only as needed):
   brief {team?, peek?}            what's new since your last brief + what needs the user (approvals, questions). Start here.
                                   (only a full brief, without team or peek, marks things as seen)
@@ -47,14 +48,26 @@ const clip = (s: string, n: number) => oneLine(String(s ?? ""), n);
 
 export function leadAction(core: Core, jobs: Jobs, deps: { inspectAgent: Function; joinPrompt: Function },
   lead: Lead, action: string, a: any): any {
+  // A team's lead sees and acts on its own team only; the gang-wide lead covers every team without a lead of its own.
+  const mine = core.leadTeams(lead);
+  const myTeams = () => core.teams().filter((x) => mine.includes(x.id));
   const teamOf = (t?: string) => {
-    if (t) { const x = core.team(t); if (!x) throw new Error(`no team "${t}". Teams: ${core.teams().map((x) => x.name).join(", ")}`); return x.id; }
-    const all = core.teams();
+    if (t) {
+      const x = core.team(t);
+      if (!x) throw new Error(`no team "${t}". Teams: ${myTeams().map((x) => x.name).join(", ") || "(none)"}`);
+      if (!mine.includes(x.id)) throw new Error(lead.team ? `you're the lead for team "${core.team(lead.team)?.name}" only; "${x.name}" isn't yours`
+        : `team "${x.name}" has its own lead; ask the user to talk to that lead`);
+      return x.id;
+    }
+    if (lead.team) return lead.team;
+    const all = myTeams();
     if (all.length === 1) return all[0].id;
     const withAgents = all.filter((x) => core.agents(x.id).length);
     if (withAgents.length === 1) return withAgents[0].id;
     throw new Error(`which team? pass team: one of ${all.map((x) => x.name).join(", ")}`);
   };
+  const ownTeam = (team: string, what: string) => { if (!mine.includes(team)) throw new Error(`${what} belongs to another team's lead`); };
+  const jobTeam = (id: number) => { const j = core.db.prepare("SELECT team FROM jobs WHERE id=?").get(id) as any; if (!j) throw new Error(`no job #${id}`); return j.team; };
   const ago = (t: number) => { const s = Math.round((now() - t) / 1000); return s < 90 ? `${s}s ago` : s < 5400 ? `${Math.round(s / 60)}m ago` : `${(s / 3600).toFixed(1)}h ago`; };
   const agentLine = (x: Agent) => {
     const appr = x.approval ? ` ⚠ waiting for user approval: ${clip(JSON.parse(x.approval).detail, 80)}` : "";
@@ -67,12 +80,13 @@ export function leadAction(core: Core, jobs: Jobs, deps: { inspectAgent: Functio
 
   switch (action) {
     case "help": return LEAD_HELP;
-    case "status": return { you: lead.name, status: lead.status, wake_on_needs: !!lead.wake_on_needs };
+    case "status": return { you: lead.name, status: lead.status, wake_on_needs: !!lead.wake_on_needs,
+      leads: lead.team ? `team ${core.team(lead.team)?.name ?? lead.team}` : `every team without its own lead: ${myTeams().map((t) => t.name).join(", ") || "(none)"}` };
     case "set_wake": core.setLeadWake(lead.id, !!a.on); return { wake_on_needs: !!a.on };
 
     case "brief": {
-      const teams = a.team ? [core.team(teamOf(a.team))!] : core.teams().filter((t) => core.agents(t.id).length);
-      const { approvals, unread, limited, stuck, issues } = core.needsYou();
+      const teams = a.team ? [core.team(teamOf(a.team))!] : myTeams().filter((t) => core.agents(t.id).length);
+      const { approvals, unread, limited, stuck, issues } = core.needsYou(mine);
       const db = core.db;
       const out: any = {
         needs_user: {
@@ -115,7 +129,7 @@ export function leadAction(core: Core, jobs: Jobs, deps: { inspectAgent: Functio
         out.teams.push(entry);
       }
       // Read marks are global, so only a full brief moves them; a one-team brief would hide other teams' news.
-      if (!a.peek && !a.team) {
+      if (!a.peek && (!a.team || lead.team)) {
         const maxA = (db.prepare("SELECT COALESCE(MAX(id),0) m FROM activity").get() as any).m;
         const maxM = (db.prepare("SELECT COALESCE(MAX(id),0) m FROM messages").get() as any).m;
         db.prepare("UPDATE leads SET seen_activity=?, seen_message=?, noticed_message=?, noticed_activity=? WHERE id=?").run(maxA, maxM, maxM, maxA, lead.id);
@@ -128,7 +142,7 @@ export function leadAction(core: Core, jobs: Jobs, deps: { inspectAgent: Functio
       return out;
     }
 
-    case "teams": return core.teams().map((t) => ({ team: t.name, id: t.id, folders: t.folderList, agents: core.agents(t.id).length, on_hold: core.holdReason(t.id) }));
+    case "teams": return myTeams().map((t) => ({ team: t.name, id: t.id, folders: t.folderList, agents: core.agents(t.id).length, on_hold: core.holdReason(t.id) }));
     case "inspect": { const T = teamOf(a.team); const d = deps.inspectAgent(T, a.agent, "digest", Math.min(a.limit ?? 10, 20)); return d; }
     case "transcript": {
       const T = teamOf(a.team);
@@ -146,18 +160,19 @@ export function leadAction(core: Core, jobs: Jobs, deps: { inspectAgent: Functio
     case "thread": {
       const root = core.db.prepare("SELECT * FROM messages WHERE id=?").get(a.id) as any;
       if (!root) throw new Error(`no message #${a.id}`);
+      ownTeam(root.team, `message #${a.id}`);
       const top = root.thread_id ? core.db.prepare("SELECT * FROM messages WHERE id=?").get(root.thread_id) as any ?? root : root;
       const replies = core.db.prepare("SELECT * FROM messages WHERE thread_id=? ORDER BY id").all(top.id) as any[];
       return [top, ...replies].map((m) => msgLine(m, true));
     }
     case "inbox": {
       const rows = core.db.prepare(`SELECT m.*, r.read_at FROM messages m LEFT JOIN receipts r ON r.message_id=m.id AND r.agent='human'
-        WHERE m.to_agent='human' ${a.all ? "" : "AND r.read_at IS NULL"} ORDER BY m.id DESC LIMIT 20`).all() as any[];
+        WHERE m.to_agent='human' AND m.team IN (${mine.map(() => "?").join(",") || "''"}) ${a.all ? "" : "AND r.read_at IS NULL"} ORDER BY m.id DESC LIMIT 20`).all(...mine) as any[];
       return rows.length ? rows.reverse().map((m) => `${m.read_at ? "" : "• "}${msgLine(m)}`) : "Nothing unread for the user.";
     }
     case "read": {
-      const ids = a.ids ?? (core.db.prepare(`SELECT id FROM messages WHERE to_agent='human'`).all() as any[]).map((r) => r.id);
-      for (const t of core.teams()) core.markRead(t.id, HUMAN, ids);
+      const ids = a.ids ?? (core.db.prepare(`SELECT id FROM messages WHERE to_agent='human' AND team IN (${mine.map(() => "?").join(",") || "''"})`).all(...mine) as any[]).map((r) => r.id);
+      for (const t of mine) core.markRead(t, HUMAN, ids);
       return { marked: ids.length };
     }
     case "tasks": {
@@ -170,7 +185,7 @@ export function leadAction(core: Core, jobs: Jobs, deps: { inspectAgent: Functio
     case "decisions": return core.decisions(teamOf(a.team)).map((d) => `#${d.id} ${d.title}${d.body ? `: ${clip(d.body, 200)}` : ""} (${d.decided_by})`);
     case "claims": return core.activeClaims(teamOf(a.team)).map((c) => `#${c.id} ${c.agent}: ${c.pattern}${c.note ? ` — ${c.note}` : ""} until ${new Date(c.expires).toLocaleTimeString()}`);
     case "jobs": return jobs.list(teamOf(a.team)).slice(0, 15).map((j) => `#${j.id} [${j.status}${j.exit_code != null ? ` exit ${j.exit_code}` : ""}] ${j.owner}: ${clip(j.name, 60)} ${j.progress ?? ""}`);
-    case "job_logs": return jobs.tail(a.id, Math.min(a.lines ?? 40, 200)) || "(no output yet)";
+    case "job_logs": ownTeam(jobTeam(a.id), `job #${a.id}`); return jobs.tail(a.id, Math.min(a.lines ?? 40, 200)) || "(no output yet)";
   }
 
   // ----- acting as the user: everything below is labeled "via <lead>" -----
@@ -185,6 +200,7 @@ export function leadAction(core: Core, jobs: Jobs, deps: { inspectAgent: Functio
       case "reply": {
         const m = core.db.prepare("SELECT * FROM messages WHERE id=?").get(a.id) as any;
         if (!m) throw new Error(`no message #${a.id}`);
+        ownTeam(m.team, `message #${a.id}`);
         if (m.from_agent === HUMAN || m.from_agent === "gang") throw new Error("that message isn't from an agent; use send");
         const r = core.send(m.team, HUMAN, m.from_agent, a.body, "answer", m.id, a.wake === false ? { wake: false } : {});
         core.markRead(m.team, HUMAN, [m.id]);
@@ -201,14 +217,15 @@ export function leadAction(core: Core, jobs: Jobs, deps: { inspectAgent: Functio
         const j = jobs.start({ team: T, owner: a.owner ?? HUMAN, name: a.name, cmd: a.cmd, cwd: a.cwd ?? JSON.parse(core.team(T)!.folders)[0] ?? "/", notify: a.notify });
         return { job: j.id, log: j.log_path };
       }
-      case "job_kill": return jobs.kill(a.id) ? "stopping" : "not running";
+      case "job_kill": ownTeam(jobTeam(a.id), `job #${a.id}`); return jobs.kill(a.id) ? "stopping" : "not running";
       case "pause": core.updateSettings(teamOf(a.team), { paused: true }); return "paused";
       case "resume": core.updateSettings(teamOf(a.team), { paused: false }); return "resumed";
       case "settings": return a.settings ? core.updateSettings(teamOf(a.team), a.settings) : core.settings(teamOf(a.team));
       case "squad_create": { const q = core.createSquad(teamOf(a.team), { name: a.name, responsibility: a.responsibility, agreements: a.agreements, members: a.members, captain: a.captain }); return `created squad "${q.name}": ${q.members.join(", ")}${q.captain ? `, captain ${q.captain}` : ""}`; }
       case "squad_update": { const q = core.updateSquad(teamOf(a.team), a.squad ?? a.id, { name: a.name, responsibility: a.responsibility, agreements: a.agreements, captain: a.captain, add: a.add, remove: a.remove }); return `squad "${q.name}": ${q.members.join(", ")}${q.captain ? `, captain ${q.captain}` : ""}`; }
       case "squad_dissolve": { core.dissolveSquad(teamOf(a.team), a.squad ?? a.id); return "dissolved"; }
-      case "team_create": { const t = core.createTeam(a.name, a.folders ?? [], "lead"); return { team: t.name, id: t.id, folders: JSON.parse(t.folders) }; }
+      case "team_create": {
+        if (lead.team) throw new Error("you lead one team; the user creates other teams (each can get its own lead)"); const t = core.createTeam(a.name, a.folders ?? [], "lead"); return { team: t.name, id: t.id, folders: JSON.parse(t.folders) }; }
       case "join_prompt": {
         const T = teamOf(a.team);
         return { prompt: deps.joinPrompt({ team: core.team(T)!.name, name: a.name, role: a.role ?? "agent", existing: !!a.existing }),
@@ -219,8 +236,8 @@ export function leadAction(core: Core, jobs: Jobs, deps: { inspectAgent: Functio
   } finally { core.via = null; }
 }
 
-export function leadJoinPrompt(name = "lead", code?: string) {
-  return `You're my gang lead (\`${name}\`): my own assistant for orchestrating my coding agents with the gang hub. ` +
+export function leadJoinPrompt(name = "lead", code?: string, team?: string | null) {
+  return `You're my gang lead (\`${name}\`)${team ? ` for the team "${team}"` : ""}: my own assistant for orchestrating ${team ? "that team's" : "my"} coding agents with the gang hub. ` +
     `You don't do the team's coding work; you help me see what's going on, understand results and messages, and act for me when I ask.\n` +
     (code ? `1. Call the gang \`lead\` tool with action "register", name "${name}" and code "${code}" (a one-time setup code, so you're approved right away). `
       : `1. Call the gang \`lead\` tool with action "register" and name "${name}". I'll approve you in the dashboard (or with \`gang lead approve\`). `) +

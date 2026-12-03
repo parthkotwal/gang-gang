@@ -158,7 +158,7 @@ export class Core {
     this.tripped.set(k, now());
     this.db.prepare(`INSERT INTO messages (team, from_agent, to_agent, kind, body, created) VALUES (?,?,?,?,?,?)`).run(team, HUB, HUMAN, "guardrail", text, now());
     this.notify(title, text.slice(0, 180));
-    this.pokeLead(`guardrail in team ${team}: ${oneLine(text, 160)}`);
+    this.pokeLead(team, `guardrail in team ${team}: ${oneLine(text, 160)}`);
   }
 
   teamsForPath(path: string): Team[] {
@@ -875,7 +875,7 @@ export class Core {
     if (lead) {
       this.db.prepare("UPDATE leads SET last_seen=?, transcript_path=COALESCE(?, transcript_path) WHERE id=?").run(now(), p.transcript_path ?? null, lead.id);
       if (event === "UserPromptSubmit" || event === "PostToolUse" || event === "SessionStart") { const w = this.leadWaiters.get(sid); if (w) { this.leadWaiters.delete(sid); w(null); } }
-      if (event === "UserPromptSubmit") this.recordPrompt("", `lead:${lead.name}`, String(p.prompt ?? ""));
+      if (event === "UserPromptSubmit") this.recordPrompt(lead.team ?? "", `lead:${lead.name}`, String(p.prompt ?? ""));
       if (lead.status === "approved" && (event === "UserPromptSubmit" || event === "SessionStart")) return { context: this.leadNotice(lead) };
       return {};
     }
@@ -953,6 +953,20 @@ export class Core {
   // ---------- the lead (the user's own delegate agent) ----------
   leads(): Lead[] { return this.db.prepare("SELECT * FROM leads WHERE status != 'revoked' ORDER BY created").all() as unknown as Lead[]; }
   lead(id: string) { return this.db.prepare("SELECT * FROM leads WHERE id=?").get(id) as Lead | undefined; }
+  /** Approved leads: one per team, plus at most one gang-wide lead (team null) for teams without their own. */
+  activeLeads() { return this.db.prepare("SELECT * FROM leads WHERE status='approved' ORDER BY approved").all() as unknown as Lead[]; }
+  /** The lead that hears about this team: its own lead, else the gang-wide one. */
+  leadFor(team: string | null | undefined) {
+    if (!team) return undefined;
+    return this.db.prepare("SELECT * FROM leads WHERE status='approved' AND (team=? OR team IS NULL) ORDER BY team IS NULL, approved DESC LIMIT 1").get(team) as Lead | undefined;
+  }
+  /** Teams this lead covers. */
+  leadTeams(l: Lead): string[] {
+    if (l.team) return [l.team];
+    const own = new Set(this.activeLeads().filter((x) => x.team).map((x) => x.team!));
+    return this.teams().map((t) => t.id).filter((t) => !own.has(t));
+  }
+  /** Most recently approved lead (any team); for places that just need "a" lead, like the dashboard's fallback. */
   activeLead() { return this.db.prepare("SELECT * FROM leads WHERE status='approved' ORDER BY approved DESC LIMIT 1").get() as Lead | undefined; }
   /** The lead bound to this session, unless the session is also a team agent (agent behavior always wins). */
   leadSession(sid: string | null | undefined) { return sid && !this.agentBySession(sid) ? this.leadBySession(sid) : undefined; }
@@ -962,29 +976,33 @@ export class Core {
   }
   /** One-time codes baked into the lead prompt the user copies: a session that presents one is approved right away,
    * since only the user (from the dashboard or `gang lead prompt`) hands them out. */
-  leadCodes = new Map<string, number>(); // code -> expires at
-  newLeadCode(): string {
+  leadCodes = new Map<string, { exp: number; team: string | null }>(); // code -> expires at, team it leads
+  newLeadCode(team: string | null = null): string {
     const t = now();
-    for (const [c, exp] of this.leadCodes) if (exp < t) this.leadCodes.delete(c);
+    for (const [c, x] of this.leadCodes) if (x.exp < t) this.leadCodes.delete(c);
+    if (team && !this.team(team)) throw new Error(`no team "${team}"`);
     const code = randomUUID().slice(0, 8);
-    this.leadCodes.set(code, t + 24 * 3600_000);
+    this.leadCodes.set(code, { exp: t + 24 * 3600_000, team: team ? this.team(team)!.id : null });
     return code;
   }
   /** A session asks to be the user's lead. With a valid setup code it's approved at once; otherwise it waits for the user. */
-  registerLead(p: { name: string; runtime: string; cwd: string; session_id?: string | null; code?: string | null }): Lead {
-    const valid = !!p.code && (this.leadCodes.get(p.code) ?? 0) > now();
+  registerLead(p: { name: string; runtime: string; cwd: string; session_id?: string | null; code?: string | null; team?: string | null }): Lead {
+    const c = p.code ? this.leadCodes.get(p.code) : undefined;
+    const valid = !!c && c.exp > now();
     if (valid) this.leadCodes.delete(p.code!);
+    // the team comes from the setup code; without one, from what the session asked for (the user confirms on approval)
+    const team = valid ? c!.team : p.team ? (this.team(p.team)?.id ?? (() => { throw new Error(`no team "${p.team}"`); })()) : null;
     const existing = this.leadBySession(p.session_id);
     if (existing) {
       this.db.prepare("UPDATE leads SET name=?, last_seen=? WHERE id=?").run(p.name, now(), existing.id);
-      if (valid && existing.status === "pending") this.approveLead(existing.id);
+      if (valid && existing.status === "pending") { this.db.prepare("UPDATE leads SET team=? WHERE id=?").run(team, existing.id); this.approveLead(existing.id); }
       return this.lead(existing.id)!;
     }
     const id = randomUUID();
-    this.db.prepare(`INSERT INTO leads (id, name, runtime, session_id, cwd, status, created, last_seen) VALUES (?,?,?,?,?,'pending',?,?)`)
-      .run(id, p.name, p.runtime, p.session_id ?? null, p.cwd, now(), now());
+    this.db.prepare(`INSERT INTO leads (id, name, runtime, session_id, cwd, status, created, last_seen, team) VALUES (?,?,?,?,?,'pending',?,?,?)`)
+      .run(id, p.name, p.runtime, p.session_id ?? null, p.cwd, now(), now(), team);
     if (valid) return this.approveLead(id);
-    this.notify("gang: a session wants to be your lead", `${p.name} (${p.runtime}) — approve it in the dashboard or with \`gang lead approve\``);
+    this.notify("gang: a session wants to be your lead", `${p.name} (${p.runtime})${team ? ` for team ${this.team(team)?.name}` : ""} — approve it in the dashboard or with \`gang lead approve\``);
     return this.lead(id)!;
   }
   bindLeadSession(id: string, sid: string, transcript: string | null) {
@@ -993,8 +1011,8 @@ export class Core {
     const prev = this.db.prepare("SELECT * FROM leads WHERE session_id=? AND id != ? AND status='approved'").get(sid, id) as Lead | undefined;
     this.db.prepare("UPDATE leads SET session_id=?, transcript_path=COALESCE(?, transcript_path) WHERE id=?").run(sid, transcript, id);
     if (prev) { // same session re-registered (e.g. its MCP server restarted): keep its approval
-      this.db.prepare("UPDATE leads SET status='approved', approved=?, seen_activity=?, seen_message=?, noticed_message=?, wake_on_needs=? WHERE id=?")
-        .run(prev.approved, prev.seen_activity, prev.seen_message, prev.noticed_message, prev.wake_on_needs, id);
+      this.db.prepare("UPDATE leads SET status='approved', approved=?, seen_activity=?, seen_message=?, noticed_message=?, wake_on_needs=?, team=? WHERE id=?")
+        .run(prev.approved, prev.seen_activity, prev.seen_message, prev.noticed_message, prev.wake_on_needs, prev.team, id);
       this.db.prepare("UPDATE leads SET status='revoked' WHERE id=?").run(prev.id);
     }
   }
@@ -1004,7 +1022,8 @@ export class Core {
     if (l.status !== "pending") throw new Error(l.status === "approved" ? "that session is already your lead" : "that lead request was rejected or revoked; ask the session to register again");
     const maxA = (this.db.prepare("SELECT COALESCE(MAX(id),0) m FROM activity").get() as any).m;
     const maxM = (this.db.prepare("SELECT COALESCE(MAX(id),0) m FROM messages").get() as any).m;
-    this.db.prepare("UPDATE leads SET status='revoked' WHERE status='approved' AND id != ?").run(id);
+    // replaces only the lead of the same team (or the previous gang-wide lead)
+    this.db.prepare("UPDATE leads SET status='revoked' WHERE status='approved' AND id != ? AND team IS ?").run(id, l.team);
     this.db.prepare("UPDATE leads SET status='approved', approved=?, seen_activity=?, seen_message=?, noticed_message=? WHERE id=?").run(now(), maxA, maxM, maxM, id);
     return this.lead(id)!;
   }
@@ -1015,8 +1034,15 @@ export class Core {
   }
   setLeadWake(id: string, on: boolean) { this.db.prepare("UPDATE leads SET wake_on_needs=? WHERE id=?").run(on ? 1 : 0, id); }
 
-  /** Things that need the user right now, across all teams. */
-  needsYou() {
+  /** Things that need the user right now, across all teams (or only these teams). */
+  needsYou(teams?: string[]) {
+    const all = this.needsYouAll();
+    if (!teams) return all;
+    const inT = (x: { team: string }) => teams.includes(x.team);
+    return { approvals: all.approvals.filter(inT), unread: all.unread.filter(inT), limited: all.limited.filter(inT),
+      stuck: all.stuck.filter(inT), issues: all.issues.filter((i: any) => !i.team || teams.includes(i.team)) };
+  }
+  private needsYouAll() {
     const approvals = (this.db.prepare("SELECT * FROM agents WHERE approval IS NOT NULL").all() as unknown as Agent[]).map((a) => ({ team: a.team, agent: a.name, app: a.app, session_title: a.title, ...JSON.parse(a.approval!) }));
     const unread = this.db.prepare(`SELECT m.* FROM messages m LEFT JOIN receipts r ON r.message_id=m.id AND r.agent='human'
       WHERE m.to_agent='human' AND r.read_at IS NULL ORDER BY m.id`).all() as unknown as Message[];
@@ -1036,15 +1062,17 @@ export class Core {
   private leadPromptAt = new Map<string, number>();
   leadNotice(lead: Lead): string | null {
     const l = { ...lead, last_noticed: this.leadNoticedAt.get(lead.id) ?? 0 };
-    const { approvals, unread } = this.needsYou();
+    const teams = this.leadTeams(lead);
+    const { approvals, unread } = this.needsYou(teams);
     const fresh = unread.filter((m) => m.id > l.noticed_message);
     const maxA = (this.db.prepare("SELECT COALESCE(MAX(id),0) m FROM activity").get() as any).m;
     // the lead's own actions (labeled via) aren't news to it
-    const otherNew = (this.db.prepare("SELECT COUNT(*) n FROM activity WHERE id > ? AND via IS NULL").get(Math.max(l.seen_activity, l.noticed_activity)) as any).n;
+    const inT = `team IN (${teams.map(() => "?").join(",") || "''"})`;
+    const otherNew = (this.db.prepare(`SELECT COUNT(*) n FROM activity WHERE id > ? AND via IS NULL AND ${inT}`).get(Math.max(l.seen_activity, l.noticed_activity), ...teams) as any).n;
     const newApprovals = approvals.filter((x) => x.at > l.last_noticed);
     const back = this.db.prepare("SELECT agent FROM followups WHERE lead_id=? AND ready_at IS NOT NULL AND delivered_at IS NULL").all(l.id) as any[];
     // the roster when it changed, or when the user comes back after a break (the start of a working session)
-    let roster = this.roster();
+    let roster = this.roster(teams);
     const prevR = this.leadRoster.get(l.id), lastAt = this.leadPromptAt.get(l.id) ?? 0;
     this.leadPromptAt.set(l.id, now());
     if (roster && roster === prevR && now() - lastAt < 30 * 60_000) roster = null;
@@ -1069,10 +1097,10 @@ export class Core {
    * actually connected, then list states, and name offline agents that have work waiting with how to reconnect them,
    * all at once. Agents idle for a week are left out.
    */
-  roster(): string | null {
+  roster(teams?: string[]): string | null {
     const week = now() - 7 * 86_400_000;
     const lines: string[] = [];
-    for (const t of this.teams()) {
+    for (const t of this.teams().filter((x) => !teams || teams.includes(x.id))) {
       const as = this.agents(t.id).filter((a) => a.last_seen > week || this.unread(t.id, a.name).length);
       if (!as.length) continue;
       for (const a of as) if (a.status === "on_call" && !(a.session_id && this.waiters.has(a.session_id))) this.setStatus(a, "asleep");
@@ -1092,9 +1120,9 @@ export class Core {
     return lines.length ? `[gang] Team availability now (ready = reachable at no cost):\n${lines.join("\n")}` : null;
   }
   /** Wake the lead (only if the user turned that on) when something needs the user. */
-  pokeLead(text: string) {
-    const l = this.activeLead();
-    if (!l?.session_id || !(l.wake_on_needs || this.openFollowups(l.id).length || this.agentsBusy().length)) return;
+  pokeLead(team: string, text: string) {
+    const l = this.leadFor(team);
+    if (!l?.session_id || !(l.wake_on_needs || this.openFollowups(l.id).length || this.agentsBusy(this.leadTeams(l)).length)) return;
     const w = this.leadWaiters.get(l.session_id);
     if (!w) return;
     this.leadWaiters.delete(l.session_id);
@@ -1102,7 +1130,7 @@ export class Core {
   }
   // ---------- lead follow-ups: what it handed out, and what came back ----------
   addFollowup(team: string, agent: string, ask: string, msgId: number) {
-    const l = this.activeLead();
+    const l = this.leadFor(team);
     if (!l) return;
     // which open task of the agent's is this about? ("Assigned you task #12", "please take task #17")
     const taskId = [...ask.matchAll(/#(\d+)/g)].map((m) => this.task(Number(m[1])))
@@ -1197,7 +1225,7 @@ export class Core {
   }
   /** An agent told the user something outside a lead hand-off: queue it for the lead. */
   reportToLead(team: string, agent: string, kind: string, body: string, msgId: number) {
-    const l = this.activeLead();
+    const l = this.leadFor(team);
     if (!l) return;
     const t = now();
     this.db.prepare(`INSERT INTO followups (lead_id, team, agent, ask, msg_id, created, touched, engaged, ready_at, result)
@@ -1208,14 +1236,16 @@ export class Core {
     this.leadBatch.unref?.();
   }
   /** Is any agent mid-turn right now? (The lead stays on call while work is going on, to hear what comes of it.) */
-  agentsBusy(): string[] {
-    return (this.db.prepare("SELECT name FROM agents WHERE status='working' AND last_seen > ?").all(now() - 30 * 60_000) as any[]).map((r) => r.name);
+  agentsBusy(teams?: string[]): string[] {
+    return (this.db.prepare("SELECT team, name FROM agents WHERE status='working' AND last_seen > ?").all(now() - 30 * 60_000) as any[])
+      .filter((r) => !teams || teams.includes(r.team)).map((r) => r.name);
   }
-  /** If the lead is parked waiting, hand it whatever results are ready. */
+  /** Hand each parked lead whatever results are ready for it. */
   deliverToLead() {
-    const l = this.activeLead();
-    const w = l?.session_id ? this.leadWaiters.get(l.session_id) : undefined;
-    if (l && w) { const text = this.followupText(l.id); if (text) { this.leadWaiters.delete(l.session_id!); w(text); } }
+    for (const l of this.activeLeads()) {
+      const w = l.session_id ? this.leadWaiters.get(l.session_id) : undefined;
+      if (w) { const text = this.followupText(l.id); if (text) { this.leadWaiters.delete(l.session_id!); w(text); } }
+    }
   }
 
   // ---------- usage limits ----------
@@ -1354,7 +1384,7 @@ export class Core {
     const ready = this.followupText(l.id);
     if (ready) return Promise.resolve(ready);
     // stays on call only if the user turned that on, or while it waits on work it handed out
-    if (!l.wake_on_needs && !this.openFollowups(l.id).length && !this.agentsBusy().length) return Promise.resolve(null);
+    if (!l.wake_on_needs && !this.openFollowups(l.id).length && !this.agentsBusy(this.leadTeams(l)).length) return Promise.resolve(null);
     const prev = this.leadWaiters.get(sid);
     if (prev) { this.leadWaiters.delete(sid); prev(null); }
     return new Promise((resolve) => {
@@ -1385,7 +1415,7 @@ export class Core {
       this.db.prepare(`INSERT INTO messages (team, from_agent, to_agent, kind, body, created) VALUES (?,?,?,?,?,?)`)
         .run(a.team, a.name, HUMAN, "approval", `Waiting ${nudge}s+ for your approval in ${app}${cur.title ? ` (“${cur.title}”)` : ""}: ${detail}`, now());
       this.notify(`gang: ${a.name} needs your approval`, `${detail.slice(0, 120)} — open it in ${app}`);
-      this.pokeLead(`${a.name} (team ${a.team}) has waited ${nudge}s for the user's approval: ${detail}`);
+      this.pokeLead(a.team, `${a.name} (team ${a.team}) has waited ${nudge}s for the user's approval: ${detail}`);
     }, nudge * 1000).unref?.();
   }
   clearApproval(a: Agent) {

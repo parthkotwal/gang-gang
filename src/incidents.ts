@@ -18,13 +18,22 @@ export type Incident = {
   lead: any; issues: any[]; hub_started: number; settings: any;
 };
 
+/** The lead an incident is about: the one named (a step-in at a lead), else the one that hears about this team. */
+function leadOf(core: Core, team: string, agent: string) {
+  if (agent.startsWith("lead:")) {
+    const ls = core.activeLeads().filter((l) => `lead:${l.name}` === agent);
+    return ls.find((l) => (l.team ?? "") === team) ?? ls[0] ?? core.activeLead();
+  }
+  return core.leadFor(team);
+}
+
 /** Best guesses at why the user had to step in, from the hub's own records. */
 export function suspects(core: Core, team: string, agent: string, kind: string, t = now()): string[] {
   const out: string[] = [];
   const since = t - WINDOW;
   const ago = (x: number) => `${Math.round((t - x) / 60_000)} min ago`;
-  const lead = core.activeLead();
   const isLead = agent.startsWith("lead:");
+  const lead = leadOf(core, team, agent);
   const targets = isLead ? core.agents().filter((a) => a.last_seen > since) : core.agents(team).filter((a) => a.name === agent);
   if (t - core.startedAt < 30 * 60_000) out.push(`The hub restarted ${ago(core.startedAt)}; waits that were open then had to reconnect.`);
   for (const a of targets) {
@@ -65,8 +74,8 @@ export function capture(core: Core, team: string, agent: string, kind: string, t
   const t = now();
   const since = t - WINDOW;
   const db = core.db;
-  const lead = core.activeLead();
-  const teams = agent.startsWith("lead:") ? null : [team];
+  const lead = leadOf(core, team, agent);
+  const teams = agent.startsWith("lead:") ? (lead?.team ? [lead.team] : null) : [team];
   const inTeams = (sql: string) => teams ? `${sql} AND team=?` : sql;
   const args = (...a: any[]) => (teams ? [...a, team] : a);
   const inc: Incident = {

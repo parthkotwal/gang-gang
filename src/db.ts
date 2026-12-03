@@ -47,6 +47,7 @@ export interface Lead {
   id: string; name: string; runtime: string; session_id: string | null; transcript_path: string | null; cwd: string | null;
   status: "pending" | "approved" | "revoked"; wake_on_needs: number; seen_activity: number; seen_message: number;
   noticed_message: number; noticed_activity: number; created: number; approved: number | null; last_seen: number;
+  team: string | null; // the team it leads; null = every team without a lead of its own (the original, gang-wide lead)
 }
 export interface Session {
   session_id: string; runtime: string; cwd: string | null; transcript_path: string | null;
@@ -140,6 +141,7 @@ export function openDb(path: string): DatabaseSync {
     seen_activity INTEGER NOT NULL DEFAULT 0, seen_message INTEGER NOT NULL DEFAULT 0, noticed_message INTEGER NOT NULL DEFAULT 0,
     created INTEGER NOT NULL, approved INTEGER, last_seen INTEGER NOT NULL);`);
   ensureColumn(db, "leads", "noticed_activity", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumn(db, "leads", "team", "TEXT"); // v9: a lead per team
   // what the lead handed to an agent and is waiting to hear back on
   db.exec(`CREATE TABLE IF NOT EXISTS followups (
     id INTEGER PRIMARY KEY AUTOINCREMENT, lead_id TEXT NOT NULL, team TEXT NOT NULL, agent TEXT NOT NULL, ask TEXT NOT NULL,

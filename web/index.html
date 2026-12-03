@@ -190,7 +190,7 @@
   <button id="newTeamBtn">＋ New team</button>
   <button class="primary" id="addAgentBtn">＋ Add agent</button>
   <button class="needs" id="needsBtn" hidden title="Things only you can do: approvals, chats to resume, problems with gang"></button>
-  <button id="leadBtn" title="Your lead: an assistant chat that sees and acts on everything here for you"></button>
+  <button id="leadBtn" title="This team's lead: an assistant chat that sees and acts on this team for you"></button>
   <button id="pauseBtn" title="Pause: agents finish their current turn and nobody wakes anybody until you resume">Pause team</button>
   <button class="inboxBtn" id="inboxBtn">Inbox <span class="count" id="inboxCount" hidden></span></button>
   <span class="small muted row" style="gap:5px" id="hubState"><span class="hubdot"></span>hub</span>
@@ -366,16 +366,16 @@ function render(force) {
   if (S.hold) setHtml($("holdbar"), `<span><b>On hold:</b> ${esc(S.hold)}. Agents finish their current turn, but stop listening, and teammate wakes become plain messages. Your own messages and wakes still work.</span>${paused ? ` <button class="small" onclick="setPaused(false)">Resume</button>` : ` <button class="small" onclick="openTeamSettings()">Change quiet hours</button>`}`);
   // lead
   const pendingLead = S.leads.filter((l) => l.status === "pending").at(-1);
-  const lead = S.leads.find((l) => l.status === "approved");
+  const lead = teamLead();
   const nPending = S.leads.filter((l) => l.status === "pending").length;
   $("leadbar").hidden = !pendingLead && !lead?.waiting;
   if (!pendingLead && lead?.waiting) setHtml($("leadbar"), `<span>Your lead <b>${esc(lead.name)}</b> is listening${lead.waiting_on?.length ? `, waiting to hear back from ${lead.waiting_on.map(esc).join(", ")}` : ""}. ` +
     `You can still type to it; it reads your message right away.</span>` +
     `${lead.runtime === "codex" ? ` <button class="small" onclick="releaseLead('${lead.id}')">Stop waiting</button>` : ""}`);
-  if (pendingLead) setHtml($("leadbar"), `<span><b>${esc(pendingLead.name)}</b> wants to be your lead${leadWhere(pendingLead)}. Once approved it can see every team and act as you (messages, wakes, tasks, decisions, pause).` +
-    `${lead ? ` <b>Approving replaces your current lead, ${esc(lead.name)}${leadWhere(lead)}.</b>` : ""}${nPending > 1 ? ` <span class="faint">(${nPending - 1} more request${nPending > 2 ? "s" : ""} after this)</span>` : ""}</span>` +
-    ` <button class="small primary" onclick="leadDo('approve','${pendingLead.id}')">${lead ? "Approve & replace" : "Approve"}</button> <button class="small ghost" onclick="leadDo('reject','${pendingLead.id}')">Reject</button>`);
-  $("leadBtn").textContent = lead ? `★ Lead: ${lead.name}` : "☆ Set up your lead";
+  if (pendingLead) setHtml($("leadbar"), `<span><b>${esc(pendingLead.name)}</b> wants to be your lead${pendingLead.team ? ` for ${esc(teamName(pendingLead.team))}` : ""}${leadWhere(pendingLead)}. Once approved it can see ${pendingLead.team ? "that team" : "every team without its own lead"} and act as you there (messages, wakes, tasks, decisions, pause).` +
+    `${replaced(pendingLead) ? ` <b>Approving replaces ${esc(replaced(pendingLead).name)}${leadWhere(replaced(pendingLead))}.</b>` : ""}${nPending > 1 ? ` <span class="faint">(${nPending - 1} more request${nPending > 2 ? "s" : ""} after this)</span>` : ""}</span>` +
+    ` <button class="small primary" onclick="leadDo('approve','${pendingLead.id}')">${replaced(pendingLead) ? "Approve & replace" : "Approve"}</button> <button class="small ghost" onclick="leadDo('reject','${pendingLead.id}')">Reject</button>`);
+  $("leadBtn").textContent = lead ? `★ Lead: ${lead.name}${lead.team ? "" : " (all teams)"}` : "☆ Set up a lead";
   $("leadBtn").onclick = () => openLead();
   const nNeeds = S.agents.filter((a) => a.approval).length + (S.needs?.limited.filter((x) => x.ready).length ?? 0) +
     (S.needs?.stuck.length ?? 0) + (S.needs?.issues.length ?? 0);
@@ -901,22 +901,30 @@ async function leadDo(what, id, extra = {}) {
   // re-sync from the server either way, so the banner and the dialog's checkbox show what's really saved
   await refresh(); render(true); if ($("dlg").open && $("dTitle").textContent.startsWith("Your lead")) openLead();
 }
+// Each team can have its own lead; a lead without a team covers every team that has none.
+const teamName = (id) => S.teams.find((t) => t.id === id)?.name ?? id;
+function teamLead(team = S.team) {
+  return S.leads.find((l) => l.status === "approved" && l.team === team) ?? S.leads.find((l) => l.status === "approved" && !l.team);
+}
+const replaced = (p) => S.leads.find((l) => l.status === "approved" && l.id !== p.id && (l.team ?? null) === (p.team ?? null));
 async function openLead() {
-  const lead = S.leads.find((l) => l.status === "approved");
+  const lead = teamLead();
+  const own = lead && lead.team === S.team;
+  const tName = teamName(S.team);
   let p;
-  try { p = (await (await fetch(`/api/lead-prompt?name=lead`)).json()).prompt; }
+  try { p = (await (await fetch(`/api/lead-prompt?name=lead&team=${encodeURIComponent(S.team)}`)).json()).prompt; }
   catch { return toast("Couldn't reach the hub. Is it running? (gang start)"); }
-  const setup = `<div><label class="field">Paste this into the chat you want as your lead <span class="faint">(Claude or Codex, new or existing, any folder)</span></label>
+  const setup = `<div><label class="field">Paste this into the chat you want as the lead for ${esc(tName)} <span class="faint">(Claude or Codex, new or existing, any folder)</span></label>
       <div class="prompt" id="lPrompt">${esc(p)}</div>
       <div class="row" style="margin-top:8px"><button class="primary" id="lCopy">Copy prompt</button><span class="small muted" id="lCopied"></span></div></div>
     <div class="small muted">It becomes your lead as soon as it reads this: the prompt carries a one-time setup code, so there's nothing to approve. Each copy works once, within a day and until the hub restarts; reopen this dialog for a fresh one.</div>`;
-  openDialog("Your lead", `<div class="stack">
-    <p class="muted" style="margin:0">Your lead is your own assistant chat above every team. It gets compact briefings (what's new, what needs you) and can do anything you can do here (message, wake, assign tasks, record decisions, pause), labeled <b>via lead</b>. It never starts agents or approves permission prompts.</p>
-    ${lead ? `<div class="card on_call" style="border-top-color:var(--wake)"><div class="head">${avatar(lead.name)}<div class="who"><div class="name">${esc(lead.name)}</div><div class="title">${leadWhere(lead)}</div></div></div>
+  openDialog(`Your lead for ${tName}`, `<div class="stack">
+    <p class="muted" style="margin:0">A lead is your own assistant chat for one team (each team can have its own; a lead set up before that covers every team without one). It gets compact briefings (what's new, what needs you) and can do anything you can do here (message, wake, assign tasks, record decisions, pause), labeled <b>via lead</b>. It never starts agents or approves permission prompts.</p>
+    ${lead ? `<div class="card on_call" style="border-top-color:var(--wake)"><div class="head">${avatar(lead.name)}<div class="who"><div class="name">${esc(lead.name)}</div><div class="title">${own ? "" : "for every team without its own lead · "}${leadWhere(lead)}</div></div></div>
       <div class="facts" style="margin-top:6px"><span>approved ${ago(lead.approved)}</span><span>active ${ago(lead.last_seen)}</span></div>
       <label class="row small" style="margin-top:10px;gap:6px"><input type="checkbox" id="lWake" ${lead.wake_on_needs ? "checked" : ""}> Wake my lead's chat when something needs me (questions to me, approvals waiting, guardrail trips)</label>
       <div class="actions"><span class="grow"></span><button class="small ghost danger" onclick="leadDo('revoke','${lead.id}')">Remove as lead</button></div></div>
-      <details><summary class="small muted" style="cursor:pointer">Set up a different chat as lead</summary><div class="stack" style="margin-top:10px">${setup}</div></details>`
+      <details ${own ? "" : "open"}><summary class="small muted" style="cursor:pointer">${own ? "Set up a different chat as this team's lead" : `Set up a lead just for ${esc(tName)}`}</summary><div class="stack" style="margin-top:10px">${setup}</div></details>`
     : setup}</div>`);
   if ($("lWake")) $("lWake").onchange = (e) => leadDo("wake", lead.id, { on: e.target.checked });
   $("lCopy").onclick = async () => { const ok = await copy(p); $("lCopied").textContent = ok ? "Copied ✓ — paste it into your lead's chat" : "Couldn't copy; select the text above"; };

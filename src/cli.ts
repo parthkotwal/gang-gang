@@ -25,9 +25,11 @@ const HELP = `GANG GANG! — a cross-agent hub for your Claude Code and Codex se
                              run a long job tracked by the hub (owner gets woken on finish)
   gang jobs | logs <id> | kill <id>
   gang lead                  show your lead agent (and any pending request to become it)
-  gang lead prompt           print + copy the prompt that makes a chat your lead (one paste, no approval step)
+  gang lead prompt [--team T] print + copy the prompt that makes a chat the lead of team T (default: the team
+                             covering this folder). One paste, no approval step. Each team can have its own lead;
+                             --all-teams instead makes one for every team without a lead of its own.
   gang lead approve [id]     approve a pending lead (id needed if several are waiting)
-  gang lead revoke           remove your lead (and reject pending requests)
+  gang lead revoke [--team T] remove a team's lead (or the only lead), and reject pending requests
   gang pause | resume        stop/allow agent-initiated wakes for this folder's team
   gang autostart on|off      start the hub at login (on by default after init)
   gang start | stop | status manage the background hub (auto-starts when agents use gang)
@@ -146,9 +148,13 @@ async function main(): Promise<number> {
       const s = await client.getJson(`${HUB_URL}/api/state`);
       const leads = s.leads as any[];
       const sub = rest[0] ?? "status";
-      const describe = (l: any) => `${l.name} (${l.runtime}${l.cwd ? `, ${l.cwd}` : ""}) — ${l.status}${l.wake_on_needs ? ", wakes when something needs you" : ""}`;
+      const allTeams = bool("--all-teams");
+      // --team, else the team covering this folder; `prompt` needs one unless --all-teams asks for a gang-wide lead
+      const teamRow = allTeams ? null : await findTeam(sub === "prompt");
+      const teamName = (id: string | null) => id ? ((s.teams as any[]).find((t) => t.id === id)?.name ?? id) : "every team without its own lead";
+      const describe = (l: any) => `${l.name} for ${teamName(l.team)} (${l.runtime}${l.cwd ? `, ${l.cwd}` : ""}) — ${l.status}${l.wake_on_needs ? ", wakes when something needs you" : ""}`;
       if (sub === "prompt") {
-        const r = await client.getJson(`${HUB_URL}/api/lead-prompt?name=${encodeURIComponent(rest[1] ?? "lead")}`);
+        const r = await client.getJson(`${HUB_URL}/api/lead-prompt?name=${encodeURIComponent(rest[1] ?? "lead")}${teamRow ? `&team=${encodeURIComponent(teamRow.id)}` : ""}`);
         console.log(r.prompt);
         try { (await import("node:child_process")).execFileSync("pbcopy", { input: r.prompt }); console.error("\n(copied — paste it into the chat you want as your lead, new or existing. It carries a one-time code, so that chat is approved as soon as it reads it.)"); } catch {}
         return 0;
@@ -162,7 +168,7 @@ async function main(): Promise<number> {
           for (const x of pending) console.log(`  gang lead approve ${x.id.slice(0, 8)}   ${describe(x)}`);
           return 1;
         }
-        const cur = leads.find((x) => x.status === "approved");
+        const cur = leads.find((x) => x.status === "approved" && (x.team ?? null) === (l.team ?? null));
         const r = await client.postJson(`${HUB_URL}/api/lead/approve`, { id: l.id });
         if (r?.error) { console.error(`gang: ${r.error}`); return 1; }
         if (cur) console.log(`Replaced your previous lead, ${describe(cur)}.`);
@@ -170,8 +176,11 @@ async function main(): Promise<number> {
         return 0;
       }
       if (sub === "revoke") {
-        for (const l of leads) await client.postJson(`${HUB_URL}/api/lead/revoke`, { id: l.id });
-        console.log(leads.length ? "Lead revoked." : "No lead to revoke.");
+        const approved = leads.filter((l) => l.status === "approved");
+        const target = teamRow ? approved.filter((l) => l.team === teamRow.id) : approved.length <= 1 ? approved : null;
+        if (!target) { console.log("You have several leads. Say which: gang lead revoke --team <team>"); for (const l of approved) console.log(`  ${describe(l)}`); return 1; }
+        for (const l of [...target, ...leads.filter((l) => l.status === "pending")]) await client.postJson(`${HUB_URL}/api/lead/revoke`, { id: l.id });
+        console.log(target.length ? `Revoked ${target.map(describe).join("; ")}.` : "No lead to revoke.");
         return 0;
       }
       if (!leads.length) console.log("No lead yet. Run `gang lead prompt` and paste it into the chat you want as your lead.");

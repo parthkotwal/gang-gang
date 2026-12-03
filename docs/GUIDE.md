@@ -94,15 +94,16 @@ a wall: agents still talk to anyone. Each member hears about it quietly at its n
 
 ## 5. Your lead (optional, recommended)
 
-The lead is one more chat, in any folder, that sits above all your teams. You talk to it instead of the dashboard:
-"what are my agents doing?", "tell impl-1 to rerun with 8192", "anything need me?".
+The lead is one more chat, in any folder, for one team. You talk to it instead of the dashboard:
+"what are my agents doing?", "tell impl-1 to rerun with 8192", "anything need me?". Each project's team can have its
+own lead, and a lead only sees and acts on its own team.
 
 ```bash
-gang lead prompt
+gang lead prompt --team <team>
 ```
 
-That copies a prompt. Paste it into the chat you want as your lead. The prompt carries a one-time setup code, so
-the chat becomes your lead as soon as it reads it, with nothing to approve. Each copy works once, within a day (and until the hub restarts).
+That copies a prompt. Paste it into the chat you want as that team's lead. The prompt carries a one-time setup code, so
+the chat becomes the team's lead as soon as it reads it, with nothing to approve. Each copy works once, within a day (and until the hub restarts).
 
 When the lead hands an agent work, it keeps listening too, and gang wakes it with the result. It also hears everything
 agents tell you, so you shouldn't have to relay "impl-1 finished" yourself.
