@@ -636,3 +636,39 @@ test("step-in stats: a wake delivered late, or read first, isn't counted as miss
   assert.equal(sum("wakes_delivered"), 3);
   assert.equal(sum("wakes_missed"), 1);
 });
+
+test("Claude desktop reopens a chat under a new session id: gang follows it to the agent (derived-from, or its register call)", async () => {
+  const { writeFileSync, mkdirSync } = await import("node:fs");
+  const { core, T } = setup();
+  const dir = join(process.env.GANG_HOME!, `proj-${Math.random()}`); mkdirSync(dir);
+  const tr = (id: string, lines: object[]) => { const p = join(dir, `${id}.jsonl`); writeFileSync(p, lines.map((l) => JSON.stringify(l)).join("\n") + "\n"); return p; };
+  // 1. a recorded chain: new → mid → s-plan (planner's registered session)
+  tr("mid", [{ type: "derived-from", sessions: [{ type: "claude_code_session", id: "s-plan", via: "resume" }] }]);
+  const p1 = tr("new1", [{ type: "custom-title" }, { type: "derived-from", sessions: [{ type: "claude_code_session", id: "mid", via: "fork" }] }]);
+  core.hookEvent("claude", "UserPromptSubmit", { session_id: "new1", transcript_path: p1, prompt: "hi" });
+  assert.equal(core.agent(T, "planner")!.session_id, "new1");
+  assert.ok(acts(core, T).some((x: any) => /reopened under a new session id/.test(x.text)));
+  // its Stop now listens as planner
+  const w = core.stopWait("new1", 5000, never);
+  assert.equal(stateOf(core.agent(T, "planner")!), "ready");
+  core.send(T, "impl", "planner", "ping"); assert.match((await w)!, /ping/);
+  // 2. no chain recorded (older reopen): the conversation's own register call says who it is
+  core.register({ team: T, name: "rev", role: "reviewer", runtime: "claude", cwd: "/repo", session_id: "s-rev-old" });
+  const p2 = tr("new2", [
+    { type: "assistant", message: { content: [{ type: "tool_use", id: "t1", name: "mcp__gang__register", input: { name: "rev", role: "reviewer" } }] } },
+    { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t1", content: [{ type: "text", text: JSON.stringify({ registered: "rev", team_id: T }, null, 2) }] }] } }]);
+  core.hookEvent("claude", "Stop", { session_id: "new2", transcript_path: p2 });
+  assert.equal(core.agent(T, "rev")!.session_id, "new2");
+  // 3. ...but never takes over an agent whose current session is still active
+  const p3 = tr("new3", [
+    { type: "assistant", message: { content: [{ type: "tool_use", id: "t2", name: "mcp__gang__register", input: { name: "rev" } }] } },
+    { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t2", content: [{ type: "text", text: JSON.stringify({ team_id: T }) }] }] } }]);
+  core.hookEvent("claude", "PostToolUse", { session_id: "new2", transcript_path: p2 }); // rev's current session just spoke
+  core.hookEvent("claude", "UserPromptSubmit", { session_id: "new3", transcript_path: p3, prompt: "x" });
+  assert.equal(core.agent(T, "rev")!.session_id, "new2");
+  // Dec 2 15:40: the app switched ids right as the old session's turn ended. Once the old one goes quiet, the new
+  // session's next hook is followed (it isn't written off for good after the first look)
+  core.db.prepare("UPDATE sessions SET last_seen=? WHERE session_id='new2'").run(Date.now() - 120_000);
+  core.hookEvent("claude", "Stop", { session_id: "new3", transcript_path: p3 });
+  assert.equal(core.agent(T, "rev")!.session_id, "new3");
+});

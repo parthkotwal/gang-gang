@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { execFile } from "node:child_process";
-import { realpathSync } from "node:fs";
-import { basename, isAbsolute, resolve } from "node:path";
+import { readFileSync, realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import type { Agent, Claim, Decision, Lead, Message, Session, Status, Task, Team, Wake } from "./db.ts";
 import { randomUUID } from "node:crypto";
@@ -223,6 +223,51 @@ export class Core {
     if (p.session_id) this.bindSession(p.team, name, p.session_id);
     this.activity(p.team, "register", name, null, `joined the gang as ${p.role || "agent"} (${p.runtime})`);
     return this.agent(p.team, name)!;
+  }
+
+  private notReopened = new Set<string>();
+  /**
+   * A Claude session gang doesn't know may be an agent's or the lead's chat, reopened: the desktop app resumes or forks
+   * a chat into a new session id, and the new transcript names where it came from ("derived-from"). Walk that chain back
+   * to a session gang has bound, and move the binding to the new id.
+   */
+  adoptReopened(sid: string, transcriptPath: string): boolean {
+    if (this.notReopened.has(sid)) return false;
+    const seen = new Set([sid]);
+    let frontier = [transcriptPath];
+    for (let depth = 0; depth < 25 && frontier.length; depth++) {
+      const next: string[] = [];
+      for (const path of frontier) for (const pid of derivedFrom(path)) {
+        if (seen.has(pid)) continue;
+        seen.add(pid);
+        const a = this.agentBySession(pid);
+        if (a) {
+          this.bindSession(a.team, a.name, sid);
+          this.activity(a.team, "status", a.name, null, "its chat was reopened under a new session id; gang followed it");
+          return true;
+        }
+        const l = this.leadBySession(pid);
+        if (l) { this.bindLeadSession(l.id, sid, transcriptPath); return true; }
+        next.push(join(dirname(path), `${pid}.jsonl`));
+      }
+      frontier = next;
+    }
+    // Older reopens don't record where they came from, but the conversation still holds the agent's register call.
+    const reg = registeredAs(transcriptPath);
+    const a = reg && this.agent(reg.team, reg.name);
+    if (a && a.session_id !== sid) {
+      const live = a.session_id && (this.waiters.has(a.session_id) ||
+        ((this.db.prepare("SELECT last_seen FROM sessions WHERE session_id=?").get(a.session_id) as any)?.last_seen ?? 0) > now() - 60_000);
+      if (!live) {
+        this.bindSession(a.team, a.name, sid);
+        this.activity(a.team, "status", a.name, null, "its chat was reopened under a new session id; gang followed it");
+        return true;
+      }
+      // the old session spoke moments ago (the app switches ids right as a turn ends): look again at the next hook
+      return false;
+    }
+    this.notReopened.add(sid);
+    return false;
   }
 
   bindSession(team: string, name: string, sid: string) {
@@ -699,6 +744,8 @@ export class Core {
       VALUES (?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET cwd=COALESCE(excluded.cwd, cwd),
       transcript_path=COALESCE(excluded.transcript_path, transcript_path), last_event=excluded.last_event, last_seen=excluded.last_seen`)
       .run(sid, runtime, p.cwd ?? null, p.transcript_path ?? null, event, now());
+    // The Claude desktop app reopens a chat under a new session id: follow it back to the agent (or lead) it belongs to.
+    if (runtime === "claude" && p.transcript_path && !this.agentBySession(sid) && !this.leadBySession(sid)) this.adoptReopened(sid, p.transcript_path);
 
     // The lead: bind on its register call, then give it a one-line notice when the user talks to it.
     if (event === "PostToolUse" && /gang.*lead$/.test(String(p.tool_name ?? "")) && p.tool_input?.action === "register") {
@@ -1300,4 +1347,41 @@ export function macNotify(title: string, body: string) {
   if (process.platform !== "darwin" || process.env.GANG_NO_NOTIFY) return;
   const esc = (s: string) => s.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
   execFile("osascript", ["-e", `display notification "${esc(body)}" with title "${esc(title)}"`], () => {});
+}
+
+/** Session ids a Claude transcript says it was resumed or forked from (its "derived-from" records; each reopen adds one). */
+export function derivedFrom(path: string): string[] {
+  let text = "";
+  try { text = readFileSync(path, "utf8"); } catch { return []; }
+  const ids: string[] = [];
+  for (const line of text.split("\n")) {
+    if (!line.includes('"derived-from"')) continue;
+    try {
+      const j = JSON.parse(line);
+      for (const x of j.sessions ?? []) if (x?.type === "claude_code_session" && typeof x.id === "string" && !ids.includes(x.id)) ids.push(x.id);
+    } catch { /* not a record */ }
+  }
+  return ids;
+}
+
+/** The last gang register call in a Claude transcript that succeeded: which agent this conversation is. */
+export function registeredAs(path: string): { team: string; name: string } | null {
+  let text = "";
+  try { text = readFileSync(path, "utf8"); } catch { return null; }
+  const uses = new Map<string, string>();
+  let found: { team: string; name: string } | null = null;
+  for (const line of text.split("\n")) {
+    if (!line.includes("register") && !line.includes("team_id")) continue;
+    let j: any; try { j = JSON.parse(line); } catch { continue; }
+    const content = j?.message?.content;
+    if (!Array.isArray(content)) continue;
+    for (const x of content) {
+      if (x?.type === "tool_use" && /gang.*__register$/.test(String(x.name)) && x.input?.name) uses.set(x.id, String(x.input.name));
+      if (x?.type === "tool_result" && uses.has(x.tool_use_id)) {
+        const team = JSON.stringify(x.content ?? "").match(/\\"team_id\\":\s*\\"([^"\\]+)/)?.[1];
+        if (team) found = { team, name: uses.get(x.tool_use_id)! };
+      }
+    }
+  }
+  return found;
 }
