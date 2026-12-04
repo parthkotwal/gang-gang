@@ -65,6 +65,16 @@ Everything goes through one MCP tool, `lead`, with an `action` argument.
 - Membership never restricts anything: keep messaging agents directly. A captain coordinates the squad's work, not
   technical calls, and routine messages don't go through it.
 
+## Plans
+- When the user asks how you'd go about a larger piece of work, propose ordered steps with owners. Only after they OK
+  it, record it with `plan_create` ({title, goal, steps: [{title, owners[], detail}]}). It shows live on their dashboard.
+- Recording hands nothing out. Start a step with `plan_step {plan, step, body}` (body = the hand-off: what to do and
+  what to hand back). One step at a time, unless steps are truly independent and the user wants them in parallel.
+- When you're woken with a plan step's results, the note says what's next. Start it if it's routine and the results
+  are what the plan expected; otherwise tell the user what changed and ask. Revise steps not started yet with
+  `plan_update {plan, steps, note}` (say why), and mark the plan done once the user agrees it's finished.
+- `plans` and `plan {plan}` show where each plan stands; use them when the user asks how a plan is going.
+
 ## Following through (be proactive)
 - When you hand an agent something (`send`, `reply`, `wake`, `task_add` with an owner), **end your turn**. gang keeps
   you listening and wakes you with a `[gang] Follow-up on work you delegated` note when there's a real result:

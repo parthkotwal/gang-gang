@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { homedir } from "node:os";
-import type { Agent, Claim, Decision, Lead, Message, Session, Squad, Status, Task, Team, Wake } from "./db.ts";
+import type { Agent, Claim, Decision, Lead, Message, Plan, PlanStep, Session, Squad, Status, Task, Team, Wake } from "./db.ts";
 import { randomUUID } from "node:crypto";
 import { stateOf, now, slug } from "./db.ts";
 import { projectFor } from "./paths.ts";
@@ -110,7 +110,8 @@ export class Core {
   deleteTeam(id: string) {
     this.db.prepare("DELETE FROM squad_members WHERE squad_id IN (SELECT id FROM squads WHERE team=?)").run(id);
     for (const l of this.db.prepare("SELECT id FROM leads WHERE team=? AND status != 'revoked'").all(id) as any[]) this.revokeLead(l.id);
-    for (const t of ["agents", "claims", "tasks", "decisions", "messages", "wakes", "activity", "jobs", "squads"]) this.db.prepare(`DELETE FROM ${t} WHERE team=?`).run(id);
+    this.db.prepare("DELETE FROM plan_steps WHERE plan_id IN (SELECT id FROM plans WHERE team=?)").run(id);
+    for (const t of ["agents", "claims", "tasks", "decisions", "messages", "wakes", "activity", "jobs", "squads", "plans"]) this.db.prepare(`DELETE FROM ${t} WHERE team=?`).run(id);
     this.db.prepare("DELETE FROM teams WHERE id=?").run(id);
   }
   settings(team: string): Settings {
@@ -780,6 +781,183 @@ export class Core {
     return this.tasks(team).find((x) => x.id === id)!;
   }
 
+  // ---------- plans ----------
+  // A plan is what the user approved with their lead: ordered steps, each with owners. Recording it hands nothing out;
+  // the lead starts each step (planStep), which creates one task per owner and sends the hand-off. A step's state comes
+  // from those tasks and its owners, so there's no second copy of anything to keep in sync.
+  private planRow(team: string, ref: string | number): Plan {
+    const all = this.db.prepare("SELECT * FROM plans WHERE team=? ORDER BY id").all(team) as unknown as Plan[];
+    const key = String(ref ?? "").trim().toLowerCase();
+    const p = typeof ref === "number" ? all.find((x) => x.id === ref)
+      : all.find((x) => x.title.toLowerCase() === key && x.status === "active") ?? all.find((x) => x.title.toLowerCase() === key)
+        ?? (/^#?\d+$/.test(key) ? all.find((x) => x.id === Number(key.replace("#", ""))) : undefined);
+    if (!p) throw new Error(`no plan "${ref}". Active plans: ${all.filter((x) => x.status === "active").map((x) => `#${x.id} ${x.title}`).join(", ") || "(none)"}`);
+    return p;
+  }
+  private planSteps(planId: number): PlanStep[] {
+    return this.db.prepare("SELECT * FROM plan_steps WHERE plan_id=? ORDER BY idx").all(planId) as unknown as PlanStep[];
+  }
+  private cleanSteps(team: string, steps: any[]) {
+    if (!Array.isArray(steps) || !steps.length) throw new Error("a plan needs at least one step: steps: [{title, owners[], detail?}]");
+    return steps.map((st, i) => {
+      const title = String(st?.title ?? "").trim();
+      if (!title) throw new Error(`step ${i + 1} needs a title`);
+      const owners = [...new Set((Array.isArray(st.owners) ? st.owners : st.owner ? [st.owner] : []).map((o: any) => String(o).trim()).filter(Boolean))] as string[];
+      if (!owners.length) throw new Error(`step ${i + 1} (“${title}”) needs at least one owner`);
+      const bad = owners.filter((o) => !this.agent(team, o));
+      if (bad.length) throw new Error(`step ${i + 1}: no agent ${bad.map((b) => `"${b}"`).join(", ")} in this team. Known: ${this.agents(team).map((a) => a.name).join(", ")}`);
+      return { title, owners, detail: String(st.detail ?? "").trim() };
+    });
+  }
+  createPlan(team: string, by: string, p: { title: string; goal?: string; squad?: string | null; steps: any[] }) {
+    const title = String(p.title ?? "").trim();
+    if (!title) throw new Error("a plan needs a title");
+    const steps = this.cleanSteps(team, p.steps);
+    const squad = p.squad ? this.squad(team, p.squad).name : null;
+    const t = now();
+    const id = Number(this.db.prepare("INSERT INTO plans (team, title, goal, squad, status, created_by, created, updated) VALUES (?,?,?,?,'active',?,?,?)")
+      .run(team, title, String(p.goal ?? "").trim(), squad, by, t, t).lastInsertRowid);
+    steps.forEach((st, i) => this.db.prepare("INSERT INTO plan_steps (plan_id, idx, title, detail, owners) VALUES (?,?,?,?,?)")
+      .run(id, i + 1, st.title, st.detail, JSON.stringify(st.owners)));
+    this.activity(team, "plan", by, null, `recorded plan “${title}”: ${steps.map((s, i) => `${i + 1}. ${s.title} (${s.owners.join(", ")})`).join("; ")}`, id);
+    return this.plan(team, id);
+  }
+  /** Start a step: one task per owner, with the hand-off message (it wakes them, like any task assignment). */
+  planStep(team: string, by: string, ref: string | number, stepNo: number, message?: string) {
+    const p = this.planRow(team, ref);
+    if (p.status !== "active") throw new Error(`plan “${p.title}” is ${p.status}`);
+    const steps = this.planSteps(p.id);
+    const st = steps.find((x) => x.idx === Number(stepNo));
+    if (!st) throw new Error(`plan “${p.title}” has steps 1–${steps.length}`);
+    if (st.skipped) throw new Error(`step ${st.idx} was dropped from the plan`);
+    if (st.started) throw new Error(`step ${st.idx} already started; message its owners directly, or update the plan`);
+    const owners = JSON.parse(st.owners) as string[];
+    const next = steps.find((x) => x.idx > st.idx && !x.skipped);
+    const context = `Part of plan “${p.title}”${p.goal ? ` (${p.goal})` : ""}: step ${st.idx} of ${steps.filter((x) => !x.skipped).length}` +
+      `${owners.length > 1 ? `, shared with ${owners.join(", ")}` : ""}.${next ? ` Next: step ${next.idx} “${next.title}” (${JSON.parse(next.owners).join(", ")}).` : " This is the last step."}`;
+    this.db.prepare("UPDATE plan_steps SET started=?, handoff=? WHERE id=?").run(now(), message?.trim() || null, st.id);
+    this.db.prepare("UPDATE plans SET updated=? WHERE id=?").run(now(), p.id);
+    const tasks = owners.filter((o) => this.agent(team, o)).map((o) => {
+      const body = [st.detail, message?.trim(), context, "When your part is finished, move your task to review or done with a one-line result note."].filter(Boolean).join("\n");
+      const t = this.addTask(team, by, { title: `${st.title}`, body, owner: o });
+      this.db.prepare("UPDATE tasks SET plan_step=? WHERE id=?").run(st.id, t.id);
+      return t.id;
+    });
+    this.activity(team, "plan", by, owners.join(", "), `started step ${st.idx} of “${p.title}”: ${st.title} → ${owners.join(", ")}`, p.id);
+    return { plan: p.title, step: st.idx, tasks };
+  }
+  /** Revise a plan: rename it, close it, or replace the steps that haven't started (a note says why, in its trail). */
+  updatePlan(team: string, by: string, ref: string | number, u: { title?: string; goal?: string; status?: string; steps?: any[]; note?: string }) {
+    const p = this.planRow(team, ref);
+    const changes: string[] = [];
+    if (u.title?.trim() && u.title.trim() !== p.title) { this.db.prepare("UPDATE plans SET title=? WHERE id=?").run(u.title.trim(), p.id); changes.push(`renamed to “${u.title.trim()}”`); }
+    if (u.goal !== undefined && u.goal.trim() !== p.goal) { this.db.prepare("UPDATE plans SET goal=? WHERE id=?").run(u.goal.trim(), p.id); changes.push("new goal"); }
+    if (u.steps) {
+      const fresh = this.cleanSteps(team, u.steps);
+      const steps = this.planSteps(p.id);
+      const kept = steps.filter((x) => x.started);
+      this.db.prepare("DELETE FROM plan_steps WHERE plan_id=? AND started IS NULL").run(p.id);
+      fresh.forEach((st, i) => this.db.prepare("INSERT INTO plan_steps (plan_id, idx, title, detail, owners) VALUES (?,?,?,?,?)")
+        .run(p.id, kept.length + i + 1, st.title, st.detail, JSON.stringify(st.owners)));
+      changes.push(`steps from ${kept.length + 1} on are now: ${fresh.map((s, i) => `${kept.length + i + 1}. ${s.title} (${s.owners.join(", ")})`).join("; ")}`);
+    }
+    if (u.status && u.status !== p.status) {
+      if (!["active", "done", "cancelled"].includes(u.status)) throw new Error("status must be active, done or cancelled");
+      this.db.prepare("UPDATE plans SET status=? WHERE id=?").run(u.status, p.id); changes.push(u.status === "active" ? "reopened" : `marked ${u.status}`);
+    }
+    if (!changes.length && !u.note) return this.plan(team, p.id);
+    this.db.prepare("UPDATE plans SET updated=? WHERE id=?").run(now(), p.id);
+    this.activity(team, "plan", by, null, `updated plan “${p.title}”: ${[...changes, u.note && `why: ${oneLine(u.note, 200)}`].filter(Boolean).join("; ")}`, p.id);
+    return this.plan(team, p.id);
+  }
+  plans(team: string, all = false) {
+    const rows = this.db.prepare(`SELECT * FROM plans WHERE team=? ${all ? "" : "AND status='active'"} ORDER BY id`).all(team) as unknown as Plan[];
+    return rows.map((p) => this.planView(p));
+  }
+  plan(team: string, ref: string | number) { return this.planView(this.planRow(team, ref)); }
+  /** A plan with each step's live state: pending, active, needs you, done (or dropped), from its tasks and owners. */
+  private planView(p: Plan) {
+    const tasks = this.tasks(p.team);
+    const unreadToUser = this.db.prepare(`SELECT m.from_agent, m.body, m.kind, m.created FROM messages m LEFT JOIN receipts r ON r.message_id=m.id AND r.agent='human'
+      WHERE m.team=? AND m.to_agent='human' AND r.read_at IS NULL`).all(p.team) as any[];
+    const steps = this.planSteps(p.id).map((st) => {
+      const owners = JSON.parse(st.owners) as string[];
+      const ts = tasks.filter((t) => t.plan_step === st.id);
+      const live = ts.filter((t) => t.status !== "cancelled");
+      const finished = st.started && live.length > 0 && live.every((t) => ["review", "done"].includes(t.status));
+      const people = owners.map((o) => {
+        const a = this.agent(p.team, o);
+        const t = ts.find((x) => x.owner === o);
+        // unread questions/blockers to the user from an owner still on the step (not task notices or heads-ups)
+        const mineDone = t && ["review", "done", "cancelled"].includes(t.status);
+        const asks = st.started && !finished && !mineDone ? unreadToUser.filter((m) => m.from_agent === o && m.created >= st.started! && !["task", "fyi", "finding", "decision"].includes(m.kind)) : [];
+        const offline = a && stateOf(a) === "offline" && t && !["review", "done", "cancelled"].includes(t.status);
+        return { name: o, state: a ? stateOf(a) : "gone", status_text: a?.status_text ?? null, task: t ? { id: t.id, status: t.status } : null,
+          ...(asks.length ? { asks_you: asks.map((m) => oneLine(m.body, 200)) } : {}), ...(offline ? { reconnect: this.reconnectHint(a!) } : {}) };
+      });
+      const needs = !!st.started && !finished && people.some((x) => x.state === "needs you" || (x as any).asks_you);
+      const state = st.skipped ? "dropped" : !st.started ? "pending" : finished ? "done" : needs ? "needs you" : "active";
+      const notes = ts.flatMap((t) => (JSON.parse(t.notes) as any[]).map((n) => ({ ...n, owner: t.owner })));
+      const trail = [
+        ...(st.handoff ? [{ at: st.started, text: `hand-off: ${st.handoff}` }] : []),
+        ...notes.map((n) => ({ at: n.at, text: `${n.by}: ${n.text}` })),
+        ...(st.started ? (this.db.prepare(`SELECT from_agent, to_agent, kind, body, created FROM messages WHERE team=? AND created >= ? AND from_agent IN (${owners.map(() => "?").join(",")})
+          AND ((to_agent='human' AND kind != 'task') OR kind IN ('finding','handoff','answer')) ORDER BY id DESC LIMIT 4`).all(p.team, st.started, ...owners) as any[]).reverse()
+          .map((m) => ({ at: m.created, text: `${m.from_agent} → ${m.to_agent === "human" ? "you" : m.to_agent === "*" ? "everyone" : m.to_agent}${m.kind !== "msg" ? ` (${m.kind})` : ""}: ${oneLine(m.body, 240)}` })) : []),
+      ].sort((a, b) => (a.at ?? 0) - (b.at ?? 0)).slice(-6);
+      return { n: st.idx, title: st.title, detail: st.detail, owners: people, state, started: st.started, trail };
+    });
+    const counted = steps.filter((s) => s.state !== "dropped");
+    const done = counted.filter((s) => s.state === "done").length;
+    const current = counted.find((s) => s.state !== "done" && s.state !== "pending") ?? null;
+    const next = counted.find((s) => s.state === "pending") ?? null;
+    return { id: p.id, title: p.title, goal: p.goal, squad: p.squad, status: p.status, created: p.created, updated: p.updated,
+      progress: `${done}/${counted.length}`, current: current?.n ?? null, next: next?.n ?? null, steps };
+  }
+  /** One line per active plan, for briefs. */
+  planLine(v: ReturnType<Core["plan"]>) {
+    const cur = v.steps.filter((s) => s.state === "active" || s.state === "needs you");
+    const nx = v.steps.find((s) => s.n === v.next);
+    return `#${v.id} ${v.title}: ${v.progress} steps done` +
+      (cur.length ? `; ${cur.map((s) => `step ${s.n} ${s.state === "needs you" ? "NEEDS THE USER" : ""} (${s.owners.map((o) => `${o.name} ${o.state}`).join(", ")})`.replace("  ", " ")).join("; ")}` : "") +
+      (nx ? `; next: step ${nx.n} “${oneLine(nx.title, 60)}” (${nx.owners.map((o) => o.name).join(", ")}) — not started` : cur.length ? "" : "; all steps done");
+  }
+  /** For the lead's follow-up when a plan task comes back: where the step and the plan stand now. */
+  planNote(taskId: number): string | null {
+    const t = this.task(taskId);
+    if (!t?.plan_step) return null;
+    const st = this.db.prepare("SELECT * FROM plan_steps WHERE id=?").get(t.plan_step) as PlanStep | undefined;
+    if (!st) return null;
+    const p = this.db.prepare("SELECT * FROM plans WHERE id=?").get(st.plan_id) as Plan | undefined;
+    if (!p || p.status !== "active") return null;
+    const v = this.planView(p);
+    const s = v.steps.find((x) => x.n === st.idx)!;
+    if (s.state !== "done") {
+      const left = s.owners.filter((o) => !o.task || !["review", "done", "cancelled"].includes(o.task.status)).map((o) => o.name);
+      return `- plan “${p.title}”: step ${st.idx} isn't finished yet (still with ${left.join(", ")})`;
+    }
+    const nx = v.steps.find((x) => x.n === v.next);
+    return `- plan “${p.title}”: step ${st.idx} “${st.title}” is done (${v.progress}). ` +
+      (nx ? `Next in the plan: step ${nx.n} “${nx.title}” (${nx.owners.map((o) => o.name).join(", ")}). Decide whether to start it (lead action plan_step) or adjust the plan; tell the user briefly.`
+        : `That was the last step: tell the user, and mark the plan done (plan_update status done) once they agree.`);
+  }
+  /** The plan steps an agent is on right now, for its briefing. */
+  agentPlanContext(a: Agent): string[] {
+    const mine = this.tasks(a.team).filter((t) => t.owner === a.name && t.plan_step && !["done", "cancelled"].includes(t.status));
+    const out: string[] = [];
+    for (const t of mine) {
+      const st = this.db.prepare("SELECT * FROM plan_steps WHERE id=?").get(t.plan_step) as PlanStep | undefined;
+      const p = st && this.db.prepare("SELECT * FROM plans WHERE id=? AND status='active'").get(st.plan_id) as Plan | undefined;
+      if (!st || !p) continue;
+      const steps = this.planSteps(p.id).filter((x) => !x.skipped);
+      const next = steps.find((x) => x.idx > st.idx);
+      const others = (JSON.parse(st.owners) as string[]).filter((o) => o !== a.name);
+      out.push(`- “${p.title}” (approved by the user): you're on step ${st.idx} of ${steps.length}, “${st.title}” (task #${t.id})` +
+        `${others.length ? `, with ${others.join(", ")}` : ""}.${next ? ` Next: step ${next.idx} “${next.title}” (${JSON.parse(next.owners).join(", ")}); the lead hands it off.` : " It's the last step."}`);
+    }
+    return out;
+  }
+
   // ---------- decisions ----------
   decisions(team: string, all = false): Decision[] {
     return this.db.prepare(`SELECT * FROM decisions WHERE team=? ${all ? "" : "AND status='active'"} ORDER BY id`).all(team) as unknown as Decision[];
@@ -861,6 +1039,8 @@ export class Core {
       `Members: ${q.members.map((n) => n === a.name ? "you" : n).join(", ")}.` +
       `${q.captain ? q.captain === a.name ? " You're its captain, appointed by the user: when the user, their lead or teammates bring the squad's work to you, coordinate it (who does what, unblocking), not technical calls for others." : ` Captain: ${q.captain}, appointed by the user to coordinate the squad's work.` : ""}` +
       `${q.agreements ? ` Working agreements: ${oneLine(q.agreements, 240)}` : ""}`).join("\n")}\nSquads are context, not walls: message anyone directly, including outside your squads.`);
+    const planCtx = this.agentPlanContext(a);
+    if (planCtx.length) parts.push(`Plans you're part of:\n${planCtx.join("\n")}`);
     if (decisions.length) parts.push(`Team decisions in effect — follow these:\n${decisions.map((d) => `- #${d.id} ${d.title}${d.body ? `: ${oneLine(d.body, 160)}` : ""}`).join("\n")}`);
     if (myTasks.length) parts.push(`Your open tasks:\n${myTasks.map((t) => `- #${t.id} [${t.status}] ${t.title}${t.blocked_by.length ? ` (blocked by #${t.blocked_by.join(", #")})` : ""}`).join("\n")}`);
     if (claims.length) parts.push(`Files claimed by teammates (ask before editing):\n${claims.map((c) => `- ${short(c.pattern)} — ${c.agent}${c.note ? ` (${c.note})` : ""}`).join("\n")}`);
@@ -1210,7 +1390,10 @@ export class Core {
       const waiting = this.waitingOn(a, f.msg_id);
       const task = f.task_id ? this.task(f.task_id) : undefined;
       if (task) {
-        if (["review", "done", "cancelled"].includes(task.status)) { ready(f, lines.join("\n") || `- task #${task.id} is ${task.status}`); continue; }
+        if (["review", "done", "cancelled"].includes(task.status)) {
+          const pn = this.planNote(task.id);
+          ready(f, [lines.join("\n") || `- task #${task.id} is ${task.status}`, pn].filter(Boolean).join("\n")); continue;
+        }
         // something for the user (e.g. blocked on them) goes to the lead now; the task stays followed
         const toUser = this.db.prepare("SELECT * FROM messages WHERE team=? AND from_agent=? AND to_agent='human' AND id > ? ORDER BY id")
           .all(a.team, a.name, Math.max(f.msg_id, f.reported_upto)) as unknown as Message[];

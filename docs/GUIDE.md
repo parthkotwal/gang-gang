@@ -108,6 +108,10 @@ the chat becomes the team's lead as soon as it reads it, with nothing to approve
 When the lead hands an agent work, it keeps listening too, and gang wakes it with the result. It also hears everything
 agents tell you, so you shouldn't have to relay "impl-1 finished" yourself.
 
+When you ask your lead how it would tackle something bigger, it proposes steps with owners. Say go and it records the
+plan: you'll see it as a strip of steps on the Overview and in the **Plans** tab, updating as agents work. The lead
+still hands off each step and checks in when one finishes.
+
 ## 6. A first run
 
 Tell your lead (or the planner directly):

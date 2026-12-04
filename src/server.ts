@@ -209,6 +209,7 @@ export function createHub(opts: { dbPath?: string; notify?: (t: string, b: strin
       decisions: core.decisions(T, true),
       claims: core.activeClaims(T),
       squads: T ? core.squads(T) : [],
+      plans: T ? core.plans(T, true).filter((p) => p.status === "active" || now() - p.updated < 14 * 86_400_000) : [],
       human: { messages: humanMsgs, unread: (humanMsgs as any[]).filter((m) => !m.read_at).length },
       needs: (() => { const n = core.needsYou(); return { limited: n.limited.filter((x) => x.team === T), stuck: n.stuck.filter((x: any) => x.team === T), issues: n.issues.filter((i: any) => !i.team || i.team === T) }; })(),
     };

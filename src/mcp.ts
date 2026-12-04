@@ -85,6 +85,8 @@ export async function runMcp() {
       depends_on: z.array(z.number().int()).optional(), supersedes: z.number().int().optional(), reply_to: z.number().int().optional(),
       cmd: z.string().optional(), cwd: z.string().optional(), folders: z.array(z.string()).optional(), lines: z.number().int().optional(),
       wake: z.boolean().optional(), on: z.boolean().optional(), peek: z.boolean().optional(), all: z.boolean().optional(),
+      plan: z.union([z.string(), z.number()]).optional().describe("plan title or id"), step: z.number().int().optional(), goal: z.string().optional(),
+      steps: z.array(z.object({ title: z.string(), owners: z.array(z.string()), detail: z.string().optional() })).optional(),
       squad: z.string().optional(), responsibility: z.string().optional(), agreements: z.string().optional(), captain: z.string().optional(),
       members: z.array(z.string()).optional(), add: z.array(z.string()).optional(), remove: z.array(z.string()).optional(),
       existing: z.boolean().optional(), filter: z.string().optional(), code: z.string().optional().describe("register: the setup code from the user's prompt"), settings: z.record(z.string(), z.any()).optional() });

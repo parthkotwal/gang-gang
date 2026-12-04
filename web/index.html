@@ -59,6 +59,17 @@
   .empty { color: var(--muted); padding: 10px 0; }
 
   /* agents */
+  /* plans: a strip per active plan on the Overview, and a checklist in the Plans tab */
+  .pstrip { display: flex; align-items: flex-start; gap: 4px; overflow-x: auto; padding: 2px 0 4px; cursor: pointer; }
+  .pstrip .st { flex: 1 1 0; min-width: 120px; border-top: 3px solid var(--line); padding: 6px 4px 0; font-size: 12px; }
+  .pstrip .st .t { font-weight: 600; } .pstrip .st .o { color: var(--muted); font-size: 11.5px; }
+  .st.p-done, .pstep.p-done { border-color: var(--working); } .st.p-active, .pstep.p-active { border-color: var(--oncall); }
+  .st.p-needs, .pstep.p-needs { border-color: var(--perm); } .st.p-pending, .pstep.p-pending { border-color: var(--line); }
+  .pmark { display: inline-block; width: 1.2em; text-align: center; font-weight: 700; }
+  .p-done .pmark { color: var(--working); } .p-active .pmark { color: var(--oncall); } .p-needs .pmark { color: var(--perm); } .p-pending .pmark { color: var(--asleep); }
+  .pstep { border-left: 3px solid var(--line); padding: 4px 0 8px 12px; margin-left: 4px; }
+  .pstep .trail { margin: 4px 0 0 1.2em; font-size: 12.5px; color: var(--muted); }
+  .pstep .trail div { white-space: pre-wrap; } .pstep .ask { color: var(--perm); font-weight: 600; }
   .squad { margin: 0 0 14px; }
   .squad .sh { display: flex; align-items: baseline; gap: 8px; margin: 0 0 8px; flex-wrap: wrap; }
   .squad .sh b { font-size: 13px; }
@@ -197,6 +208,7 @@
 </header>
 <nav class="tabs" id="tabs">
   <button data-tab="overview" class="on">Overview</button>
+  <button data-tab="plans">Plans<span class="n" id="nPlans"></span></button>
   <button data-tab="tasks">Tasks<span class="n" id="nTasks"></span></button>
   <button data-tab="decisions">Decisions<span class="n" id="nDecisions"></span></button>
   <button data-tab="jobs">Jobs<span class="n" id="nJobs"></span></button>
@@ -383,6 +395,7 @@ function render(force) {
   $("needsBtn").textContent = `${nNeeds} need${nNeeds === 1 ? "s" : ""} you`;
   $("nHealth").textContent = S.needs?.issues.length || "";
   const open = S.tasks.filter((x) => !["done", "cancelled"].includes(x.status)).length;
+  $("nPlans").textContent = (S.plans || []).filter((p) => p.status === "active").length || "";
   $("nTasks").textContent = open || ""; $("nDecisions").textContent = S.decisions.filter((d) => d.status === "active").length || "";
   $("nJobs").textContent = S.jobs.filter((j) => j.status === "running").length || ""; $("nClaims").textContent = S.claims.length || "";
   if ($("inbox").classList.contains("open") && !$("inbox").contains(document.activeElement)) renderInbox();
@@ -391,7 +404,7 @@ function render(force) {
   const main = $("main");
   if (!force && main.contains(document.activeElement) && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) return;
   if (!S.teams.length) { setHtml(main, onboardingHtml()); return; }
-  const html = { overview: overviewHtml, tasks: tasksHtml, decisions: decisionsHtml, jobs: jobsHtml, files: filesHtml, health: healthHtml }[tab]();
+  const html = { overview: overviewHtml, plans: plansHtml, tasks: tasksHtml, decisions: decisionsHtml, jobs: jobsHtml, files: filesHtml, health: healthHtml }[tab]();
   const drafts = formTeam === S.team ? snapForm(main) : {};
   formTeam = S.team;
   // bindFeed unclamps short items (changing heights), so it must run before keepScroll restores the view
@@ -539,11 +552,56 @@ async function dissolveSquad(id) {
   dlg.close(); toast("Squad dissolved"); refresh();
 }
 
+// ---------- plans ----------
+// Plans the user approved with their lead: steps the lead hands off one at a time. Read-only here; the lead records
+// and runs them. Step state (pending / active / needs you / done) comes from the step's tasks and its owners.
+const P_CLS = { done: "p-done", active: "p-active", "needs you": "p-needs", pending: "p-pending" };
+const P_MARK = { done: "✓", active: "●", "needs you": "!", pending: "○" };
+const P_LABEL = { done: "Done", active: "In progress", "needs you": "Needs you", pending: "Not started" };
+// an owner's state only means something on a started step: done with its part, or working / needs you / offline on it
+const ownerBit = (o, s) => `${esc(o.name)}${s.state === "pending" ? "" : o.task && ["review", "done"].includes(o.task.status) ? " · done"
+  : o.state === "working" ? " · working" : o.state === "needs you" ? " · needs you" : o.state === "offline" ? " · offline" : ""}`;
+function planStrip(p) {
+  const steps = p.steps.filter((s) => s.state !== "dropped");
+  return `<div class="squad"><div class="sh"><b>${esc(p.title)}</b>${p.goal ? `<span class="resp">${esc(p.goal)}</span>` : ""}<span class="grow"></span>
+      <span class="small muted">${p.progress} steps done</span> <button class="small ghost" onclick="openPlan(${p.id})">Open</button></div>
+    <div class="pstrip" onclick="openPlan(${p.id})">${steps.map((s) => {
+      const live = s.owners.find((o) => o.state === "working" && o.status_text);
+      return `<div class="st ${P_CLS[s.state]}" title="${esc(P_LABEL[s.state])}${s.detail ? `
+${esc(s.detail)}` : ""}"><div class="t"><span class="pmark">${P_MARK[s.state]}</span>${s.n}. ${esc(s.title)}</div>
+        <div class="o">${s.owners.map((o) => ownerBit(o, s)).join(", ")}</div>${live && s.state !== "done" ? `<div class="o faint">“${esc(live.status_text.slice(0, 70))}”</div>` : ""}</div>`;
+    }).join("")}</div></div>`;
+}
+function planDetail(p) {
+  return `<div class="stack">${p.steps.filter((s) => s.state !== "dropped").map((s) => `<div class="pstep ${P_CLS[s.state]}">
+      <div class="row" style="gap:8px"><span class="pmark">${P_MARK[s.state]}</span><b>${s.n}. ${esc(s.title)}</b><span class="small muted">${P_LABEL[s.state]}${s.started ? ` · started ${ago(s.started)}` : ""}</span></div>
+      ${s.detail ? `<div class="small muted" style="margin-left:1.2em">${esc(s.detail)}</div>` : ""}
+      <div class="small" style="margin:3px 0 0 1.2em">${s.owners.map((o) => `<div><span class="row" style="gap:6px;display:inline-flex">${avatar(o.name, true)}<span>${esc(o.name)}</span></span> <span class="muted">${s.state === "pending" ? "" : esc(o.state)}${o.task ? ` · task #${o.task.id} ${esc(o.task.status.replace("_", " "))}` : ""}</span>` +
+        `${o.status_text && s.state !== "pending" ? ` <span class="faint">— ${esc(o.status_text)}</span>` : ""}` +
+        `${o.reconnect ? `<div class="faint" style="margin-left:1.4em">Offline with this step waiting: ${esc(o.reconnect)}</div>` : ""}` +
+        `${o.asks_you ? o.asks_you.map((q) => `<div class="ask" style="margin-left:1.4em">Asks you: ${esc(q)}</div>`).join("") : ""}</div>`).join("")}</div>
+      ${s.trail.length ? `<div class="trail">${s.trail.map((t) => `<div>${t.at ? `<span class="faint">${ago(t.at)}</span> ` : ""}${esc(t.text)}</div>`).join("")}</div>` : ""}
+    </div>`).join("")}</div>`;
+}
+function openPlan(id) {
+  const p = (S.plans || []).find((x) => x.id === id); if (!p) return;
+  openDialog(`Plan: ${p.title}`, `${p.goal ? `<p class="muted" style="margin-top:0">${esc(p.goal)}</p>` : ""}<div class="small muted" style="margin-bottom:10px">${p.progress} steps done · ${esc(p.status)}${p.squad ? ` · squad ${esc(p.squad)}` : ""} · your lead hands off each step</div>${planDetail(p)}`, "", true);
+}
+function plansHtml() {
+  const plans = S.plans || [];
+  if (!plans.length) return `<section class="panel"><h2>Plans</h2><div class="empty">No plans yet. When you agree a plan with your lead, it records it here (steps, owners, order) and you can follow it live. Your lead still hands off each step.</div></section>`;
+  const active = plans.filter((p) => p.status === "active"), past = plans.filter((p) => p.status !== "active");
+  return active.map((p) => `<section class="panel"><h2>${esc(p.title)} <span class="grow"></span><span style="text-transform:none;letter-spacing:0">${p.progress} steps done</span></h2>
+      ${p.goal ? `<p class="muted" style="margin-top:0">${esc(p.goal)}</p>` : ""}${planDetail(p)}</section>`).join("") +
+    (past.length ? `<section class="panel"><h2>Finished and cancelled</h2>${past.map((p) => `<div class="row" style="margin:4px 0"><a href="#" onclick="openPlan(${p.id});return false">${esc(p.title)}</a><span class="small muted">${esc(p.status)} · ${p.progress} · ${ago(p.updated)}</span></div>`).join("")}</section>` : "");
+}
+
 function overviewHtml() {
   const agents = S.agents.length ? agentsBySquad()
     : `<div class="empty">No one's in the gang yet. <button class="primary small" onclick="openAddAgent()">＋ Add agent</button></div>`;
-  const kinds = [["message", "Messages"], ["wake", "Wakes"], ["finding", "Findings"], ["task", "Tasks"], ["decision", "Decisions"], ["job", "Jobs"], ["claim", "Files"], ["squad", "Squads"], ["approval", "Approvals"], ["guardrail", "Guardrails"], ["status", "Status"]];
+  const kinds = [["message", "Messages"], ["wake", "Wakes"], ["finding", "Findings"], ["task", "Tasks"], ["decision", "Decisions"], ["job", "Jobs"], ["claim", "Files"], ["squad", "Squads"], ["plan", "Plans"], ["approval", "Approvals"], ["guardrail", "Guardrails"], ["status", "Status"]];
   return `<div class="grid2"><div>
+      ${(S.plans || []).some((p) => p.status === "active") ? `<section class="panel"><h2>Plans <span class="grow"></span><a href="#" class="small" style="text-transform:none;letter-spacing:0" onclick="setTab('plans');return false">All plans</a></h2>${S.plans.filter((p) => p.status === "active").map(planStrip).join("")}</section>` : ""}
       <section class="panel"><h2>Agents <span class="grow"></span>${S.agents.length ? `<button class="small ghost" onclick="openSquad()" title="A named group of agents with a responsibility and, optionally, a captain who coordinates its work">＋ Squad</button>` : ""}</h2>${agents}</section>
       <section class="panel"><h2>Message the team</h2>
         <div class="row" style="align-items:flex-start">

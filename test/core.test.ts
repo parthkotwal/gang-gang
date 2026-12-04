@@ -825,3 +825,55 @@ test("squads: names win over ids, captain can't be named and removed at once, lo
   assert.equal(core.squad(T, "alpha").captain, null);
   assert.match(core.unread(T, "impl").at(-1)!.body, /planner left the team, so squad "alpha" has no captain now/);
 });
+
+test("plans: recorded without hand-offs; the lead starts steps; state from tasks and owners; the lead hears what's next", () => {
+  const { core, T, l, run } = leadSetup();
+  core.approveLead(l.id);
+  core.register({ team: T, name: "rev", role: "reviewer", runtime: "claude", cwd: "/repo", session_id: "s-rev" });
+  assert.throws(() => run("plan_create", { title: "x", steps: [{ title: "a", owners: ["nobody"] }] }), /no agent "nobody"/);
+  assert.throws(() => run("plan_create", { title: "x", steps: [] }), /at least one step/);
+  const before = core.db.prepare("SELECT COUNT(*) n FROM messages").get().n;
+  assert.match(run("plan_create", { title: "Level 5", goal: "a portal-ready level-5 task", steps: [
+    { title: "Freeze the spec", owners: ["planner", "rev"] }, { title: "Build the task", owners: ["impl"], detail: "one runnable task" },
+    { title: "Review it", owners: ["rev"] }] }), /recorded plan #\d+ “Level 5” \(3 steps; nothing handed out yet\)/);
+  assert.equal(core.db.prepare("SELECT COUNT(*) n FROM messages").get().n, before, "recording a plan sends nothing");
+  let v = core.plan(T, "Level 5");
+  assert.deepEqual(v.steps.map((s) => s.state), ["pending", "pending", "pending"]);
+  assert.match(run("plans")[0], /Level 5: 0\/3 steps done; next: step 1 “Freeze the spec” \(planner, rev\) — not started/);
+  // step 1: a task per owner, with the hand-off and the plan context; it wakes them like any assignment
+  assert.match(run("plan_step", { plan: "Level 5", step: 1, body: "list both chains and the optimum" }), /started step 1 of “Level 5”: task\(s\) #\d+, #\d+/);
+  assert.throws(() => run("plan_step", { plan: "Level 5", step: 1 }), /already started/);
+  const note = core.unread(T, "rev").at(-1)!;
+  assert.match(note.body, /list both chains and the optimum/); assert.match(note.body, /Part of plan “Level 5” \(a portal-ready level-5 task\): step 1 of 3, shared with planner, rev\. Next: step 2 “Build the task” \(impl\)/);
+  assert.match(core.briefing(core.agent(T, "rev")!), /Plans you're part of:\n- “Level 5” \(approved by the user\): you're on step 1 of 3, “Freeze the spec”.*with planner/);
+  v = core.plan(T, "Level 5");
+  assert.equal(v.steps[0].state, "active"); assert.match(v.steps[0].trail[0].text, /hand-off: list both chains/);
+  // a question to the user from an owner flags the step
+  core.send(T, "rev", "human", "which optimum definition?", "question");
+  v = core.plan(T, "Level 5");
+  assert.equal(v.steps[0].state, "needs you"); assert.match(v.steps[0].owners.find((o) => o.name === "rev")!.asks_you![0], /which optimum/);
+  core.markRead(T, "human", [core.db.prepare("SELECT MAX(id) m FROM messages").get().m]);
+  // one owner done: not finished yet, and the lead hears who it's still with
+  const [t1, t2] = v.steps[0].owners.map((o) => o.task!.id);
+  const rev = core.agent(T, "rev")!; core.engage(rev); core.inbox(T, "rev");
+  core.updateTask(T, "rev", t2, { status: "done", note: "spec frozen" });
+  core.stopWait("s-rev", 1, never);
+  assert.match(core.followupText(l.id, false) ?? "", /step 1 isn't finished yet \(still with planner\)/);
+assert.equal(core.plan(T, "Level 5").steps[0].state, "active");
+  // both done: the lead hears the step is done and what's next
+  const pl = core.agent(T, "planner")!; core.engage(pl); core.inbox(T, "planner");
+  core.updateTask(T, "planner", t1, { status: "review" });
+  core.stopWait("s-plan", 1, never);
+  assert.match(core.followupText(l.id) ?? "", /step 1 “Freeze the spec” is done \(1\/3\)\. Next in the plan: step 2 “Build the task” \(impl\)/);
+  v = core.plan(T, "Level 5");
+  assert.equal(v.steps[0].state, "done"); assert.ok(v.steps[0].trail.some((t) => /spec frozen/.test(t.text)));
+  // revising replaces only the steps not started; closing it
+  run("plan_update", { plan: "Level 5", steps: [{ title: "Build and review", owners: ["impl", "rev"] }], note: "merged review into build" });
+  v = core.plan(T, "Level 5");
+  assert.deepEqual(v.steps.map((s) => s.title), ["Freeze the spec", "Build and review"]);
+  assert.ok(acts(core, T).some((r: any) => /why: merged review into build/.test(r.text)));
+  assert.match(run("brief").teams[0].plans[0], /Level 5: 1\/2 steps done/);
+  run("plan_update", { plan: "Level 5", status: "done" });
+  assert.equal(core.plans(T).length, 0); assert.equal(core.plans(T, true)[0].status, "done");
+  assert.throws(() => run("plan_step", { plan: v.id, step: 2 }), /is done/);
+});

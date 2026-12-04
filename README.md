@@ -23,6 +23,16 @@ prompt for you.
   as set up by you; changes reach the affected agents as a quiet note (nothing wakes). The dashboard groups agent cards
   by squad, marks captains and agents in several squads, lists agents in no squad, and flags squad members that are
   offline with work waiting. The lead's `squads` action is a short briefing built from existing state.
+- **Plan**: a sequence of steps you agreed with your lead ("researcher-2 and reviewer-2 freeze the spec, then impl-2
+  builds the task, then reviewer-1 reviews it…"). Once you OK it, the lead records it (`plan_create`). That hands
+  nothing out: the lead starts each step (`plan_step`), which gives every owner of that step a task with the hand-off and
+  the plan context, and wakes them. When a step's tasks reach review or done, the lead is woken with the results and
+  what's next in the plan, and decides the next hand-off. It can revise the steps not started yet (`plan_update`, with
+  a reason shown in the plan's trail). Agents on a step see the plan, their step and who's next. The dashboard shows
+  active plans as a live strip on the Overview and in full in the **Plans** tab: each step is not started, in
+  progress, needs you (an owner asked you something or is waiting on an approval or limit) or done, with its owners'
+  states and status lines, and a short trail (hand-off, task notes, what owners reported). Only you and your lead
+  record or change plans.
 - **Agent states** (the same four everywhere: dashboard, the lead, and agents' view of teammates):
   - **Working**: running a turn.
   - **Ready**: finished its turn and listening for teammates, at no cost. A message starts it instantly.

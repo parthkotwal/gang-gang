@@ -29,7 +29,7 @@ export interface Job {
 }
 export interface Task {
   id: number; team: string; title: string; body: string | null; status: string; owner: string | null;
-  created_by: string; depends_on: string; notes: string; created: number; updated: number;
+  created_by: string; depends_on: string; notes: string; created: number; updated: number; plan_step: number | null;
 }
 export interface Decision {
   id: number; team: string; title: string; body: string; decided_by: string; status: string;
@@ -38,6 +38,14 @@ export interface Decision {
 export interface Squad {
   id: number; team: string; name: string; responsibility: string; agreements: string; captain: string | null;
   status: "active" | "dissolved"; created: number; updated: number;
+}
+export interface Plan {
+  id: number; team: string; title: string; goal: string; squad: string | null; status: "active" | "done" | "cancelled";
+  created_by: string; created: number; updated: number;
+}
+export interface PlanStep {
+  id: number; plan_id: number; idx: number; title: string; detail: string; owners: string; // JSON array
+  started: number | null; handoff: string | null; skipped: number;
 }
 export interface Claim {
   id: number; team: string; agent: string; pattern: string; exclusive: number; note: string | null;
@@ -166,6 +174,14 @@ export function openDb(path: string): DatabaseSync {
     id INTEGER PRIMARY KEY AUTOINCREMENT, team TEXT NOT NULL, name TEXT NOT NULL, responsibility TEXT NOT NULL DEFAULT '',
     agreements TEXT NOT NULL DEFAULT '', captain TEXT, status TEXT NOT NULL DEFAULT 'active', created INTEGER NOT NULL, updated INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS squad_members (squad_id INTEGER NOT NULL, agent TEXT NOT NULL, added INTEGER NOT NULL, PRIMARY KEY (squad_id, agent));`);
+  // v10: plans: an approved sequence of steps the lead hands off one at a time; steps link to tasks
+  db.exec(`CREATE TABLE IF NOT EXISTS plans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, team TEXT NOT NULL, title TEXT NOT NULL, goal TEXT NOT NULL DEFAULT '', squad TEXT,
+    status TEXT NOT NULL DEFAULT 'active', created_by TEXT NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS plan_steps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, plan_id INTEGER NOT NULL, idx INTEGER NOT NULL, title TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '', owners TEXT NOT NULL DEFAULT '[]', started INTEGER, handoff TEXT, skipped INTEGER NOT NULL DEFAULT 0);`);
+  ensureColumn(db, "tasks", "plan_step", "INTEGER");
   return db;
 }
 

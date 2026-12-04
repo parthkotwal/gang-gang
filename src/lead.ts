@@ -12,6 +12,7 @@ export const LEAD_ACTIONS = [
   "send", "reply", "wake", "tasks", "task_add", "task_update", "decisions", "decide", "retract", "claims", "release_claim",
   "jobs", "job_start", "job_logs", "job_kill", "pause", "resume", "settings", "team_create", "join_prompt", "set_wake",
   "squads", "squad_create", "squad_update", "squad_dissolve",
+  "plans", "plan", "plan_create", "plan_step", "plan_update",
 ] as const;
 
 export const LEAD_HELP = `gang lead tool — you act for the user on the gang team you lead (or, as the gang-wide lead, on every team
@@ -27,6 +28,8 @@ Read (cheap first, drill down only as needed):
   inbox {all?}                    messages to the user (unread by default); read {ids?} marks them read
   squads {team?}                  each squad: captain, members and their state, open tasks, offline members with work
                                   waiting; plus agents in several squads and unaffiliated ones
+  plans {team?, all?}             active plans, one line each (all: include done/cancelled); plan {plan} = every step's
+                                  live state, owners and trail
   tasks {team?, filter?} · decisions {team?} · claims {team?} · jobs {team?} · job_logs {id, lines?}
 Act as the user (labeled "via lead" everywhere; agents treat it as the user for coordination):
   send {team?, to, body, kind?, reply_to?, wake?}   reply {id, body, wake?}   wake {team?, to, reason}
@@ -38,6 +41,12 @@ Act as the user (labeled "via lead" everywhere; agents treat it as the user for 
   squad_create {team?, name, responsibility?, agreements?, members?[], captain?}   (when the user asks; you may suggest a captain)
   squad_update {team?, squad, name?, responsibility?, agreements?, captain?, add?[], remove?[]}  (captain "" = none)
   squad_dissolve {team?, squad}   members are told quietly (no wake); their tasks and work stay as they are
+  plan_create {team?, title, goal?, squad?, steps: [{title, owners[], detail?}]}   ONLY after the user approved the plan
+                                  in chat. Records it; nothing is handed out yet. Shown live on the user's dashboard.
+  plan_step {plan, step, body?}   start step N: a task per owner with your hand-off (body) and the plan context; wakes
+                                  them. You're woken with results; the note says what's next. Start one step at a time.
+  plan_update {plan, title?, goal?, status?, steps?, note?}   steps replaces the steps not started yet; status
+                                  done/cancelled/active; note says why (shown in the plan's trail)
   team_create {name, folders[]}   join_prompt {team?, name, role, existing?}  (hand the prompt to the user; never start agents)
   set_wake {on}                   wake this chat when something needs the user (default off)
 Rules: confirm with the user before anything big or irreversible (killing jobs, retracting decisions, pausing, assigning
@@ -111,6 +120,7 @@ export function leadAction(core: Core, jobs: Jobs, deps: { inspectAgent: Functio
           agents: core.agents(t.id).map(agentLine),
           open_tasks: tasks.filter((x) => !["done", "cancelled"].includes(x.status)).length,
           blocked_tasks: tasks.filter((x) => x.blocked_by.length && x.status !== "done").map((x) => `#${x.id} ${clip(x.title, 60)} waits on #${x.blocked_by.join(",#")}`),
+          ...(core.plans(t.id).length ? { plans: core.plans(t.id).map((v) => core.planLine(v)) } : {}),
           ...(core.squads(t.id).length ? { squads: core.squads(t.id).map((q) => `${q.name}: ${q.members.join(", ")}${q.captain ? ` (captain ${q.captain})` : ""}`) } : {}),
           running_jobs: jobs.list(t.id).filter((j) => j.status === "running").map((j) => `#${j.id} ${j.owner}: ${clip(j.name, 50)} ${j.progress ?? ""}`),
         };
@@ -183,6 +193,16 @@ export function leadAction(core: Core, jobs: Jobs, deps: { inspectAgent: Functio
       if (a.filter !== "all") list = list.filter((t) => !["done", "cancelled"].includes(t.status));
       return list.map((t) => `#${t.id} [${t.status}] ${t.title}${t.owner ? ` — ${t.owner}` : ""}${t.blocked_by.length ? ` (waits on #${t.blocked_by.join(",#")})` : ""}`);
     }
+    case "plans": {
+      const list = core.plans(teamOf(a.team), !!a.all);
+      return list.length ? list.map((v) => a.all && v.status !== "active" ? `#${v.id} ${v.title} (${v.status}, ${v.progress})` : core.planLine(v)) : "No active plans.";
+    }
+    case "plan": {
+      const v = core.plan(teamOf(a.team), a.plan ?? a.id);
+      return { plan: v.title, goal: v.goal || undefined, status: v.status, progress: v.progress,
+        steps: v.steps.map((st) => `${st.n}. [${st.state}] ${st.title} — ${st.owners.map((o) => `${o.name} ${o.state}${o.task ? ` (task #${o.task.id} ${o.task.status})` : ""}${(o as any).asks_you ? ` asks the user: ${clip((o as any).asks_you.at(-1), 160)}` : ""}`).join("; ")}` +
+          (st.trail.length ? `\n   ${st.trail.slice(-3).map((t) => clip(t.text, 200)).join("\n   ")}` : "")) };
+    }
     case "squads": { const b = core.squadBrief(teamOf(a.team)); return b.squads.length ? b : { ...b, hint: "No squads yet. squad_create sets one up when the user asks." }; }
     case "decisions": return core.decisions(teamOf(a.team)).map((d) => `#${d.id} ${d.title}${d.body ? `: ${clip(d.body, 200)}` : ""} (${d.decided_by})`);
     case "claims": return core.activeClaims(teamOf(a.team)).map((c) => `#${c.id} ${c.agent}: ${c.pattern}${c.note ? ` — ${c.note}` : ""} until ${new Date(c.expires).toLocaleTimeString()}`);
@@ -223,6 +243,12 @@ export function leadAction(core: Core, jobs: Jobs, deps: { inspectAgent: Functio
       case "pause": core.updateSettings(teamOf(a.team), { paused: true }); return "paused";
       case "resume": core.updateSettings(teamOf(a.team), { paused: false }); return "resumed";
       case "settings": return a.settings ? core.updateSettings(teamOf(a.team), a.settings) : core.settings(teamOf(a.team));
+      case "plan_create": {
+        const v = core.createPlan(teamOf(a.team), HUMAN, { title: a.title, goal: a.goal, squad: a.squad, steps: a.steps });
+        return `recorded plan #${v.id} “${v.title}” (${v.steps.length} steps; nothing handed out yet). Start step 1 with plan_step when the user wants to go.`;
+      }
+      case "plan_step": { const r = core.planStep(teamOf(a.team), HUMAN, a.plan ?? a.id, Number(a.step), a.body); return `started step ${r.step} of “${r.plan}”: task(s) #${r.tasks.join(", #")}. End your turn; you're woken with results.`; }
+      case "plan_update": { const v = core.updatePlan(teamOf(a.team), HUMAN, a.plan ?? a.id, { title: a.title, goal: a.goal, status: a.status, steps: a.steps, note: a.note }); return core.planLine(v); }
       case "squad_create": { const q = core.createSquad(teamOf(a.team), { name: a.name, responsibility: a.responsibility, agreements: a.agreements, members: a.members, captain: a.captain }); return `created squad "${q.name}": ${q.members.join(", ")}${q.captain ? `, captain ${q.captain}` : ""}`; }
       case "squad_update": { const q = core.updateSquad(teamOf(a.team), a.squad ?? a.id, { name: a.name, responsibility: a.responsibility, agreements: a.agreements, captain: a.captain, add: a.add, remove: a.remove }); return `squad "${q.name}": ${q.members.join(", ")}${q.captain ? `, captain ${q.captain}` : ""}`; }
       case "squad_dissolve": { core.dissolveSquad(teamOf(a.team), a.squad ?? a.id); return "dissolved"; }
